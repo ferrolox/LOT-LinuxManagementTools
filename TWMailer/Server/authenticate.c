@@ -2,7 +2,7 @@
 // Created by platschek on 05.12.26.
 //
 
-#include "ldap.h"
+#include "authenticate.h"
 
 #include <stdio.h>
 #include <string.h>
