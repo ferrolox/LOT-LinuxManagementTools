@@ -1,3 +1,4 @@
+
 #define _POSIX_C_SOURCE 200809L
 
 #include <arpa/inet.h>
@@ -20,6 +21,14 @@
 #include <stdarg.h>
 #include <stdbool.h>
 
+#ifdef __APPLE__
+#define SEND_FLAGS 0
+#elif defined(__linux__)
+#define SEND_FLAGS MSG_NOSIGNAL
+#else
+#error "Unsupported operating system"
+#endif
+
 #include "synchronization.h"
 
 #define FIELD_MAX 4096
@@ -28,7 +37,7 @@
 
 typedef struct {
     char *data;
-    size_t len, cap;
+    size_t length, capacity;
 } Buffer;
 
 typedef struct {
@@ -41,231 +50,231 @@ typedef struct {
     const char *root;
 } Connection;
 
-static void print_error_and_exit(const bool use_errno, const char *msg, ...) {
-    if (use_errno) perror(msg);
+static void print_error_and_exit(const bool use_errno, const char *message, ...) {
+    if (use_errno) perror(message);
     else {
-        va_list args;
-        va_start(args, msg);
-        vfprintf(stderr, msg, args);
-        va_end(args);
+        va_list arguments;
+        va_start(arguments, message);
+        vfprintf(stderr, message, arguments);
+        va_end(arguments);
     }
 
     exit(EXIT_FAILURE);
 }
 
-static void clear_buffer(Buffer *b) {
-    free(b->data);
-    *b = (Buffer){0};
+static void clear_buffer(Buffer *buffer) {
+    free(buffer->data);
+    *buffer = (Buffer){0};
 }
 
 // A dynamic buffer allows messages to grow without requiring a fixed maximum size.
-static int append(Buffer *b, const char *s, size_t n) {
-    if (n > SIZE_MAX - b->len - 1) return -1;
+static int append(Buffer *buffer, const char *data, size_t data_length) {
+    if (data_length > SIZE_MAX - buffer->length - 1) return -1;
 
-    const size_t need = b->len + n + 1;
+    const size_t required_capacity = buffer->length + data_length + 1;
 
-    if (need > b->cap) {
-        size_t cap = b->cap ? b->cap : 256;
+    if (required_capacity > buffer->capacity) {
+        size_t new_capacity = buffer->capacity ? buffer->capacity : 256;
 
-        while (cap < need) {
-            if (cap > SIZE_MAX / 2) {
-                cap = need;
+        while (new_capacity < required_capacity) {
+            if (new_capacity > SIZE_MAX / 2) {
+                new_capacity = required_capacity;
                 break;
             }
 
-            cap *= 2;
+            new_capacity *= 2;
         }
 
-        char *p = realloc(b->data, cap);
+        char *new_data = realloc(buffer->data, new_capacity);
 
-        if (!p) return -1;
+        if (!new_data) return -1;
 
-        b->data = p;
-        b->cap = cap;
+        buffer->data = new_data;
+        buffer->capacity = new_capacity;
     }
 
-    memcpy(b->data + b->len, s, n);
+    memcpy(buffer->data + buffer->length, data, data_length);
 
-    b->len += n;
-    b->data[b->len] = '\0';
+    buffer->length += data_length;
+    buffer->data[buffer->length] = '\0';
 
     return 0;
 }
 
 // Read one protocol line at a time to avoid consuming data belonging to the next field. 0=success, 1=EOF, -1=error/oversize.
-static int read_line(const int fd, Buffer *out, const size_t max) {
-    out->len = 0;
+static int read_line(const int fd, Buffer *output, const size_t maximum_length) {
+    output->length = 0;
 
-    if (out->data) out->data[0] = '\0';
+    if (output->data) output->data[0] = '\0';
 
     for (;;) {
-        char c;
-        const ssize_t n = recv(fd, &c, 1, 0);
+        char character;
+        const ssize_t bytes_received = recv(fd, &character, 1, 0);
 
-        if (n < 0 && errno == EINTR) continue;
-        if (n == 0) return 1;
-        if (n < 0) return -1;
+        if (bytes_received < 0 && errno == EINTR) continue;
+        if (bytes_received == 0) return 1;
+        if (bytes_received < 0) return -1;
 
-        if (c == '\n') {
-            if (out->len && out->data[out->len - 1] == '\r') {
-                out->data[--out->len] = '\0';
+        if (character == '\n') {
+            if (output->length && output->data[output->length - 1] == '\r') {
+                output->data[--output->length] = '\0';
             }
 
             return 0;
         }
 
-        if (max && out->len >= max) return -1;
-        if (append(out, &c, 1)) return -1;
+        if (maximum_length && output->length >= maximum_length) return -1;
+        if (append(output, &character, 1)) return -1;
     }
 }
 
 // TCP may send only part of a buffer, so keep sending until all bytes are transmitted.
-static int send_all(const int fd, const char *s, const size_t len) {
-    while (len) {
-        const ssize_t n = send(fd, s, len, MSG_NOSIGNAL);
+static int send_all(const int fd, const char *data, size_t remaining_length) {
+    while (remaining_length) {
+        const ssize_t bytes_sent = send(fd, data, remaining_length, SEND_FLAGS);
 
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return -1;
+        if (bytes_sent < 0 && errno == EINTR) continue;
+        if (bytes_sent <= 0) return -1;
 
-        s += n;
-        len -= (size_t) n;
+        data += bytes_sent;
+        remaining_length -= (size_t) bytes_sent;
     }
     return 0;
 }
 
-static int reply(const int fd, const char *s) {
-    return send_all(fd, s, strlen(s));
+static int reply(const int fd, const char *message) {
+    return send_all(fd, message, strlen(message));
 }
 
 // Validate usernames before using them to construct filesystem paths.
-static int valid_user(const char *s) {
-    const size_t n = strlen(s);
+static int valid_user(const char *username) {
+    const size_t username_length = strlen(username);
 
-    if (!n || n > USER_MAX) return 0;
+    if (!username_length || username_length > USER_MAX) return 0;
 
-    for (; *s; ++s) {
-        if (!(*s >= 'a' && *s <= 'z') && !(*s >= '0' && *s <= '9')) {
+    for (; *username; ++username) {
+        if (!(*username >= 'a' && *username <= 'z') && !(*username >= '0' && *username <= '9')) {
             return 0;
         }
     }
     return 1;
 }
 
-static int construct_directory_path(char *destination, const size_t size, const char *root, const char *user) {
-    const int possible_writes = snprintf(destination, size, "%s/%s", root, user);
+static int construct_directory_path(char *destination, const size_t destination_size, const char *root, const char *username) {
+    const int written_length = snprintf(destination, destination_size, "%s/%s", root, username);
 
-    return possible_writes >= 0 && (size_t) possible_writes < size ? 0 : -1;
+    return written_length >= 0 && (size_t) written_length < destination_size ? 0 : -1;
 }
 
 // An existing path is accepted only if it is actually a directory.
-static int mkdir_if_missing(const char *path) {
-    if (mkdir(path, 0700) == 0) return 0;
+static int mkdir_if_missing(const char *directory_path) {
+    if (mkdir(directory_path, 0700) == 0) return 0;
     if (errno != EEXIST) return -1;
 
-    struct stat st;
+    struct stat directory_status;
 
-    return stat(path, &st) == 0 && S_ISDIR(st.st_mode) ? 0 : -1;
+    return stat(directory_path, &directory_status) == 0 && S_ISDIR(directory_status.st_mode) ? 0 : -1;
 }
 
-static int file_cmp(const void *a, const void *b) {
-    const MailFile *x = a, *y = b;
+static int file_cmp(const void *left_entry, const void *right_entry) {
+    const MailFile *left_file = left_entry, *right_file = right_entry;
 
-    return (x->id > y->id) - (x->id < y->id);
+    return (left_file->id > right_file->id) - (left_file->id < right_file->id);
 }
 
-static void free_files(MailFile *files, const size_t n) {
-    for (size_t i = 0; i < n; i++) free(files[i].name);
+static void free_files(MailFile *files, const size_t file_count) {
+    for (size_t file_index = 0; file_index < file_count; file_index++) free(files[file_index].name);
 
     free(files);
 }
 
-static int parse_filename(const char *s, unsigned long long *id) {
-    if (*s < '0' || *s > '9') return 0;
+static int parse_filename(const char *filename, unsigned long long *message_id) {
+    if (*filename < '0' || *filename > '9') return 0;
 
     errno = 0;
-    char *end;
-    unsigned long long v = strtoull(s, &end, 10);
+    char *filename_end;
+    unsigned long long parsed_id = strtoull(filename, &filename_end, 10);
 
-    if (errno || !v || strcmp(end, ".msg") != 0) return 0;
+    if (errno || !parsed_id || strcmp(filename_end, ".msg") != 0) return 0;
 
-    *id = v;
+    *message_id = parsed_id;
     return 1;
 }
 
 // Collect valid message files and sort them by ID to provide consistent message numbering. Increasing ID order
-static int list_files(const char *dir, MailFile **result, size_t *count) {
-    *result = NULL;
-    *count = 0;
-    DIR *d = opendir(dir);
+static int list_files(const char *directory, MailFile **result_files, size_t *result_count) {
+    *result_files = NULL;
+    *result_count = 0;
+    DIR *directory_stream = opendir(directory);
 
-    if (!d) return errno == ENOENT ? 0 : -1;
+    if (!directory_stream) return errno == ENOENT ? 0 : -1;
 
     MailFile *files = NULL;
-    size_t n = 0, cap = 0;
-    struct dirent *e;
+    size_t file_count = 0, allocated_capacity = 0;
+    struct dirent *directory_entry;
     int status = 0;
 
-    while ((e = readdir(d))) {
-        unsigned long long id;
+    while ((directory_entry = readdir(directory_stream))) {
+        unsigned long long message_id;
 
-        if (!parse_filename(e->d_name, &id)) continue;
+        if (!parse_filename(directory_entry->d_name, &message_id)) continue;
 
-        if (n == cap) {
-            const size_t next = cap ? cap * 2 : 8;
+        if (file_count == allocated_capacity) {
+            const size_t new_capacity = allocated_capacity ? allocated_capacity * 2 : 8;
 
-            if (next < cap || next > SIZE_MAX / sizeof(*files)) {
+            if (new_capacity < allocated_capacity || new_capacity > SIZE_MAX / sizeof(*files)) {
                 status = -1;
                 break;
             }
 
-            MailFile *p = realloc(files, next * sizeof(*files));
+            MailFile *new_files = realloc(files, new_capacity * sizeof(*files));
 
-            if (!p) {
+            if (!new_files) {
                 status = -1;
                 break;
             }
 
-            files = p;
-            cap = next;
+            files = new_files;
+            allocated_capacity = new_capacity;
         }
 
-        files[n].name = strdup(e->d_name);
+        files[file_count].name = strdup(directory_entry->d_name);
 
-        if (!files[n].name) {
+        if (!files[file_count].name) {
             status = -1;
             break;
         }
 
-        files[n].id = id;
-        n++;
+        files[file_count].id = message_id;
+        file_count++;
     }
 
-    if (closedir(d)) status = -1;
+    if (closedir(directory_stream)) status = -1;
     if (status) {
-        free_files(files, n);
+        free_files(files, file_count);
         return -1;
     }
 
-    qsort(files, n, sizeof(*files), file_cmp);
-    *result = files;
-    *count = n;
+    qsort(files, file_count, sizeof(*files), file_cmp);
+    *result_files = files;
+    *result_count = file_count;
     return 0;
 }
 
-static int path_for(char *dst, const size_t cap, const char *dir, const char *name) {
-    const int n = snprintf(dst, cap, "%s/%s", dir, name);
-    return n >= 0 && (size_t) n < cap ? 0 : -1;
+static int path_for(char *destination, const size_t destination_size, const char *directory, const char *filename) {
+    const int written_length = snprintf(destination, destination_size, "%s/%s", directory, filename);
+    return written_length >= 0 && (size_t) written_length < destination_size ? 0 : -1;
 }
 
-static int write_all_file(const int fd, const char *s, size_t len) {
-    while (len) {
-        const ssize_t n = write(fd, s, len);
+static int write_all_file(const int fd, const char *data, size_t remaining_length) {
+    while (remaining_length) {
+        const ssize_t bytes_written = write(fd, data, remaining_length);
 
-        if (n < 0 && errno == EINTR) continue;
-        if (n <= 0) return -1;
+        if (bytes_written < 0 && errno == EINTR) continue;
+        if (bytes_written <= 0) return -1;
 
-        s += n;
-        len -= (size_t) n;
+        data += bytes_written;
+        remaining_length -= (size_t) bytes_written;
     }
     return 0;
 }
@@ -283,43 +292,43 @@ static int save_mail(const char *root, const char *receiver, const Buffer *mail)
         goto cleanup;
 
     MailFile *files = NULL;
-    size_t count = 0;
+    size_t file_count = 0;
 
-    if (list_files(directory, &files, &count)) goto cleanup;
+    if (list_files(directory, &files, &file_count)) goto cleanup;
 
-    unsigned long long id = count ? files[count - 1].id : 0;
-    free_files(files, count);
+    unsigned long long message_id = file_count ? files[file_count - 1].id : 0;
+    free_files(files, file_count);
 
-    if (id == ULLONG_MAX) goto cleanup;
+    if (message_id == ULLONG_MAX) goto cleanup;
 
-    int possible_writes = snprintf(temporary_file, sizeof(temporary_file), "%s/.temporary_fileXXXXXX", directory);
-    if (possible_writes < 0 || (size_t) possible_writes >= sizeof(temporary_file)) goto cleanup;
+    int written_length = snprintf(temporary_file, sizeof(temporary_file), "%s/.temporary_fileXXXXXX", directory);
+    if (written_length < 0 || (size_t) written_length >= sizeof(temporary_file)) goto cleanup;
 
     fd = mkstemp(temporary_file);
     if (fd < 0) goto cleanup;
 
-    int ok = write_all_file(fd, mail->data, mail->len);
+    int write_status = write_all_file(fd, mail->data, mail->length);
 
-    if (ok == 0 && fsync(fd)) ok = -1;
-    if (close(fd)) ok = -1;
+    if (write_status == 0 && fsync(fd)) write_status = -1;
+    if (close(fd)) write_status = -1;
     fd = -1;
 
-    if (!ok) {
+    if (!write_status) {
         do {
-            ++id;
-            possible_writes = snprintf(final_file, sizeof(final_file), "%s/%llu.msg", directory, id);
+            ++message_id;
+            written_length = snprintf(final_file, sizeof(final_file), "%s/%llu.msg", directory, message_id);
 
-            if (possible_writes < 0 || (size_t) possible_writes >= sizeof(final_file)) {
-                ok = -1;
+            if (written_length < 0 || (size_t)written_length >= sizeof(final_file)) {
+                write_status = -1;
                 break;
             }
-        } while (access(final_file, F_OK) == 0 && id != ULLONG_MAX);
+        } while (access(final_file, F_OK) == 0 && message_id != ULLONG_MAX);
 
-        if (id == ULLONG_MAX && access(final_file, F_OK) == 0) ok = -1;
-        if (!ok && rename(temporary_file, final_file)) ok = -1;
+        if (message_id == ULLONG_MAX && access(final_file, F_OK) == 0) write_status = -1;
+        if (!write_status && rename(temporary_file, final_file)) write_status = -1;
     }
 
-    if (ok) unlink(temporary_file);
+    if (write_status) unlink(temporary_file);
     else result = 0;
 
 cleanup:
@@ -332,30 +341,30 @@ cleanup:
 
 // The subject is the third line of each stored message, after sender and receiver.
 static int send_subject(const int client, const char *path) {
-    FILE *f = fopen(path, "rb");
+    FILE *file = fopen(path, "rb");
 
-    if (!f) return -1;
+    if (!file) return -1;
 
     char *line = NULL;
-    size_t cap = 0;
-    ssize_t n;
+    size_t line_capacity = 0;
+    ssize_t line_length = 0;
 
-    for (int i = 0; i < 3; i++) {
-        n = getline(&line, &cap, f);
+    for (int line_number = 0; line_number < 3; line_number++) {
+        line_length = getline(&line, &line_capacity, file);
 
-        if (n < 0) {
+        if (line_length < 0) {
             free(line);
-            fclose(f);
+            fclose(file);
             return -1;
         }
     }
 
-    int status = send_all(client, line, (size_t) n);
+    int status = send_all(client, line, (size_t) line_length);
 
-    if (n == 0 || line[n - 1] != '\n') status = status ? status : reply(client, "\n");
+    if (line_length == 0 || line[line_length - 1] != '\n') status = status ? status : reply(client, "\n");
 
     free(line);
-    fclose(f);
+    fclose(file);
     return status;
 }
 
@@ -364,26 +373,24 @@ static int handle_send(const int client, const char *root) {
     char receiver[USER_MAX + 1] = {0};
     int valid = 1, status = -1;
 
-    for (int i = 0; i < 3; i++) {
-        const int r = read_line(client, &line,FIELD_MAX);
+    for (int line_number = 0; line_number < 3; line_number++) {
+        const int read_status = read_line(client, &line,FIELD_MAX);
 
-        if (r) goto cleanup;
-
-        if (i == 0 || i == 1) {
+        if (read_status) goto cleanup;
+        if (line_number == 0 || line_number == 1) {
             if (!valid_user(line.data ? line.data : "")) valid = 0;
-            if (i == 1 && valid)
-                strcpy(receiver, line.data);
+            if (line_number == 1 && valid) strcpy(receiver, line.data);
         }
-        else if (line.len > SUBJECT_MAX) valid = 0;
+        else if (line.length > SUBJECT_MAX) valid = 0;
 
-        if (append(&mail, line.data ? line.data : "", line.len) || append(&mail, "\n", 1)) goto cleanup;
+        if (append(&mail, line.data ? line.data : "", line.length) || append(&mail, "\n", 1)) goto cleanup;
     }
 
     // Continue consuming the body even when metadata is invalid to keep the protocol synchronized.
     for (;;) {
         if (read_line(client, &line, 0)) goto cleanup;
-        if (line.len == 1 && line.data[0] == '.') break;
-        if (valid && (append(&mail, line.data ? line.data : "", line.len) || append(&mail, "\n", 1))) goto cleanup;
+        if (line.length == 1 && line.data[0] == '.') break;
+        if (valid && (append(&mail, line.data ? line.data : "", line.length) || append(&mail, "\n", 1))) goto cleanup;
     }
 
     if (valid && append(&mail, ".\n", 2)) goto cleanup;
@@ -404,7 +411,7 @@ static int handle_list(const int client, const char *root) {
     MailFile *files = NULL;
     const char *username = NULL;
 
-    size_t count = 0;
+    size_t file_count = 0;
     int status = -1;
     bool locked = false;
 
@@ -416,24 +423,24 @@ static int handle_list(const int client, const char *root) {
 
     locked = true;
 
-    if (construct_directory_path(directory, sizeof(directory), root, username) || list_files(directory, &files, &count))
+    if (construct_directory_path(directory, sizeof(directory), root, username) || list_files(directory, &files, &file_count))
         goto cleanup;
 
-    char number[64];
-    const int n = snprintf(number, sizeof(number), "%zu\n", count);
+    char message_count[64];
+    const int written_length = snprintf(message_count, sizeof(message_count), "%zu\n", file_count);
 
-    if (n < 0 || (size_t) n >= sizeof(number) || send_all(client, number, (size_t) n)) goto cleanup;
+    if (written_length < 0 || (size_t) written_length >= sizeof(message_count) || send_all(client, message_count, (size_t) written_length)) goto cleanup;
 
-    for (size_t i = 0; i < count; i++) {
-        char path[PATH_MAX];
+    for (size_t file_index = 0; file_index < file_count; file_index++) {
+        char message_path[PATH_MAX];
 
-        if (path_for(path, sizeof(path), directory, files[i].name) || send_subject(client, path)) goto cleanup;
+        if (path_for(message_path, sizeof(message_path), directory, files[file_index].name) || send_subject(client, message_path)) goto cleanup;
     }
 
     status = 0;
 
 cleanup:
-    free_files(files, count);
+    free_files(files, file_count);
 
     if (locked) unlock_user_inbox(username);
 
@@ -441,20 +448,20 @@ cleanup:
     return status;
 }
 
-static int parse_index(const char *s, size_t *out) {
-    if (!s || !*s) return -1;
+static int parse_index(const char *number_string, size_t *message_index) {
+    if (!number_string || !*number_string) return -1;
 
-    for (const char *p = s; *p; p++) {
-        if (*p < '0' || *p > '9') return -1;
+    for (const char *character = number_string; *character; character++) {
+        if (*character < '0' || *character > '9') return -1;
     }
 
     errno = 0;
-    char *end;
-    const unsigned long long v = strtoull(s, &end, 10);
+    char *number_end;
+    const unsigned long long parsed_number = strtoull(number_string, &number_end, 10);
 
-    if (errno || *end || v == 0 || v > SIZE_MAX) return -1;
+    if (errno || *number_end || parsed_number == 0 || parsed_number > SIZE_MAX) return -1;
 
-    *out = (size_t) v;
+    *message_index = (size_t) parsed_number;
     return 0;
 }
 
@@ -467,7 +474,7 @@ static int handle_read_delete(const int client, const char *root, const int del)
     MailFile *files = NULL;
     const char *username = NULL;
 
-    size_t count = 0, index = 0;
+    size_t file_count = 0, message_index = 0;
     int status = -1;
     bool locked = false;
 
@@ -475,14 +482,14 @@ static int handle_read_delete(const int client, const char *root, const int del)
 
     username = user.data ? user.data : "";
 
-    if (!valid_user(username) || parse_index(number.data, &index) || lock_user_inbox(username) != 0) goto cleanup;
+    if (!valid_user(username) || parse_index(number.data, &message_index) || lock_user_inbox(username) != 0) goto cleanup;
 
     locked = true;
 
     if (construct_directory_path(directory, sizeof(directory), root, username)
-        || list_files(directory, &files, &count)
-        || index > count
-        || path_for(path, sizeof(path), directory, files[index - 1].name)) {
+        || list_files(directory, &files, &file_count)
+        || message_index > file_count
+        || path_for(path, sizeof(path), directory, files[message_index - 1].name)) {
         status = reply(client, "ERR\n");
         goto cleanup;
     }
@@ -503,14 +510,14 @@ static int handle_read_delete(const int client, const char *root, const int del)
             goto cleanup;
         }
 
-        char buf[8192];
-        ssize_t n;
+        char buffer[8192];
+        ssize_t bytes_read;
         status = 0;
 
-        while ((n = read(fd, buf, sizeof(buf))) != 0) {
-            if (n < 0 && errno == EINTR) continue;
+        while ((bytes_read = read(fd, buffer, sizeof(buffer))) != 0) {
+            if (bytes_read < 0 && errno == EINTR) continue;
 
-            if (n < 0 || send_all(client, buf, (size_t) n)) {
+            if (bytes_read < 0 || send_all(client, buffer, (size_t) bytes_read)) {
                 status = -1;
                 break;
             }
@@ -520,7 +527,7 @@ static int handle_read_delete(const int client, const char *root, const int del)
     }
 
 cleanup:
-    free_files(files, count);
+    free_files(files, file_count);
 
     if (locked) unlock_user_inbox(username);
 
@@ -532,23 +539,23 @@ cleanup:
 
 
 // Each client can issue multiple commands over one connection until QUIT or a communication error.
-static void *handle_connection(void *arg) {
-    Connection *connection = arg;
+static void *handle_connection(void *argument) {
+    Connection *connection = argument;
     Buffer command = {0};
 
     while (read_line(connection->socket, &command,FIELD_MAX) == 0) {
-        const char *string = command.data ? command.data : "";
-        int result;
+        const char *command_string = command.data ? command.data : "";
+        int command_status;
 
         // TODO: Implement Login Handling.
 
-        if (!strcmp(string, "SEND")) result = handle_send(connection->socket, connection->root);
-        else if (!strcmp(string, "LIST")) result = handle_list(connection->socket, connection->root);
-        else if (!strcmp(string, "READ")) result = handle_read_delete(connection->socket, connection->root, 0);
-        else if (!strcmp(string, "DEL")) result = handle_read_delete(connection->socket, connection->root, 1);
-        else if (!strcmp(string, "QUIT")) break;
-        else result = reply(connection->socket, "ERR\n");
-        if (result) break;
+        if (!strcmp(command_string, "SEND")) command_status = handle_send(connection->socket, connection->root);
+        else if (!strcmp(command_string, "LIST")) command_status = handle_list(connection->socket, connection->root);
+        else if (!strcmp(command_string, "READ")) command_status = handle_read_delete(connection->socket, connection->root, 0);
+        else if (!strcmp(command_string, "DEL")) command_status = handle_read_delete(connection->socket, connection->root, 1);
+        else if (!strcmp(command_string, "QUIT")) break;
+        else command_status = reply(connection->socket, "ERR\n");
+        if (command_status) break;
     }
 
     close(connection->socket);
@@ -565,10 +572,10 @@ int main(const int argc, char **argv) {
     signal(SIGPIPE,SIG_IGN);
 
     errno = 0;
-    char *end;
-    const long port = strtol(argv[1], &end, 10);
+    char *port_end;
+    const long port = strtol(argv[1], &port_end, 10);
 
-    if (errno || !*argv[1] || *end || port < 1 || port > 65535) print_error_and_exit(false, "Invalid port (1-65535)\n");
+    if (errno || !*argv[1] || *port_end || port < 1 || port > 65535) print_error_and_exit(false, "Invalid port (1-65535)\n");
     if (mkdir_if_missing(argv[2])) print_error_and_exit(true, "mail spool directory");
 
     const int server = socket(AF_INET,SOCK_STREAM, 0);
@@ -577,13 +584,13 @@ int main(const int argc, char **argv) {
 
     setsockopt(server,SOL_SOCKET,SO_REUSEADDR, &(int){1}, sizeof(int));
 
-    struct sockaddr_in addr = {0};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    addr.sin_port = htons((uint16_t)port);
+    struct sockaddr_in address = {0};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons((uint16_t)port);
 
     // Bind to all IPv4 interfaces and listen for incoming connections.
-    if (bind(server, (struct sockaddr *) &addr, sizeof(addr)) < 0 || listen(server, 5) < 0) {
+    if (bind(server, (struct sockaddr *) &address, sizeof(address)) < 0 || listen(server, 5) < 0) {
         close(server);
 
         print_error_and_exit(true, "bind/listen");
@@ -612,8 +619,8 @@ int main(const int argc, char **argv) {
         connection->socket = client;
         connection->root = argv[2];
 
-        pthread_t p_thread;
-        const int thread_status = pthread_create(&p_thread, NULL, handle_connection, connection);
+        pthread_t client_thread;
+        const int thread_status = pthread_create(&client_thread, NULL, handle_connection, connection);
 
         if (thread_status != 0) {
             fprintf(stderr, "pthread_create: %s\n", strerror(thread_status));
@@ -624,6 +631,6 @@ int main(const int argc, char **argv) {
             continue;
         }
 
-        pthread_detach(p_thread);
+        pthread_detach(client_thread);
     }
 }
