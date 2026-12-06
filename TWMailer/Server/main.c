@@ -634,3 +634,104 @@ int main(const int argc, char **argv) {
         pthread_detach(client_thread);
     }
 }
+
+/* LDAP-Code für main
+    const char *user = getenv("ldapuser");
+    const char *password = getenv("ldappw");
+
+    char input[256] = {0};
+    char dn[256];
+
+    LDAP *handle = NULL;
+    LDAPMessage *result = NULL;
+
+    char uid[] = "uid";
+    char cn[] = "cn";
+
+    char *attributes[] = {
+        uid,
+        cn,
+        NULL
+    };
+
+    int rc;
+
+    // Read username from command line
+    if (argc >= 3 && strcmp(argv[1], "--user") == 0)
+    {
+        user = argv[2];
+    }
+
+    // Read password interactively
+    if (argc == 4 && strcmp(argv[3], "--pw") == 0)
+    {
+        if (read_password(input, sizeof(input)) != 0)
+        {
+            fprintf(stderr, "Password input failed\n");
+
+            return EXIT_FAILURE;
+        }
+
+        password = input;
+    }
+
+    // Build Distinguished Name
+    rc = myldap_build_dn(
+        user ? user : "",
+        dn,
+        sizeof(dn)
+    );
+
+    // Establish connection
+    if (rc == LDAP_SUCCESS)
+    {
+        rc = myldap_connect(
+            &handle,
+            MYLDAP_URI
+        );
+    }
+
+    // Authenticate
+    if (rc == LDAP_SUCCESS)
+    {
+        rc = myldap_bind(
+            handle,
+            dn,
+            password ? password : ""
+        );
+    }
+
+    // Perform search
+    if (rc == LDAP_SUCCESS)
+    {
+        rc = myldap_search(
+            handle,
+            MYLDAP_BASE,
+            MYLDAP_FILTER,
+            attributes,
+            &result
+        );
+    }
+
+    // Print results or error
+    if (rc == LDAP_SUCCESS)
+    {
+        myldap_print_results(handle, result);
+    }
+    else
+    {
+        fprintf(
+            stderr,
+            "LDAP error: %s\n",
+            ldap_err2string(rc)
+        );
+    }
+
+    // Cleanup
+    myldap_free_results(result);
+    myldap_disconnect(handle);
+
+    return rc == LDAP_SUCCESS
+        ? EXIT_SUCCESS
+        : EXIT_FAILURE;
+ */
