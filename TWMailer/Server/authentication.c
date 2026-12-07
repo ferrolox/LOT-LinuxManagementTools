@@ -144,25 +144,6 @@ static void free_results(LDAPMessage *result) {
     if (result) ldap_msgfree(result);
 }
 
-static int search(LDAP *handle, const char *base, const char *filter, char **attributes, LDAPMessage **result) {
-    if (!result) return LDAP_PARAM_ERROR;
-
-    *result = NULL;
-
-    if (!handle || !base || !filter) return LDAP_PARAM_ERROR;
-
-    const struct timeval timeout = {.tv_sec = 15, .tv_usec = 0};
-    const int rc = ldap_search_ext_s(handle, base, LDAP_SCOPE_SUBTREE, filter, attributes, 0, NULL, NULL, &timeout, 500,
-                                     result);
-
-    if (rc != LDAP_SUCCESS) {
-        free_results(*result);
-        *result = NULL;
-    }
-
-    return rc;
-}
-
 static void print_attribute_values(LDAP *handle, LDAPMessage *entry, const char *attribute) {
     BerValue **values = ldap_get_values_len(handle, entry, attribute);
 

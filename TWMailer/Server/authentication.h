@@ -20,9 +20,6 @@ int connect(LDAP **handle, const char *uri);
 // Authenticate user
 int bind(LDAP *handle, const char *dn, const char *password);
 
-// Search LDAP directory
-int search(LDAP *handle, const char *base, const char *filter, char **attributes, LDAPMessage **result);
-
 // Print search results
 void print_results(LDAP *handle, LDAPMessage *result);
 
