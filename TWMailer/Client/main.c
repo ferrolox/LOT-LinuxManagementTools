@@ -201,18 +201,13 @@ static int receive_status(int socket_fd) {
 
 // The message body is transmitted line by line because its length is unrestricted.
 static int handle_send(int socket_fd) {
-    char *sender = NULL;
     char *receiver = NULL;
     char *subject = NULL;
 
-    size_t sender_capacity = 0;
     size_t receiver_capacity = 0;
     size_t subject_capacity = 0;
 
     int result;
-
-    result = read_username("Sender: ", &sender, &sender_capacity);
-    if (result != 1) goto cleanup;
 
     result = read_username("Receiver: ", &receiver, &receiver_capacity);
     if (result != 1) goto cleanup;
@@ -226,8 +221,9 @@ static int handle_send(int socket_fd) {
         goto cleanup;
     }
 
-    if (send_line(socket_fd, "SEND") == -1 || send_line(socket_fd, sender) == -1 ||
-        send_line(socket_fd, receiver) == -1 || send_line(socket_fd, subject) == -1) {
+    if (send_line(socket_fd, "SEND") == -1 ||
+        send_line(socket_fd, receiver) == -1 ||
+        send_line(socket_fd, subject) == -1) {
         result = -1;
         goto cleanup;
     }
@@ -264,30 +260,19 @@ static int handle_send(int socket_fd) {
     result = receive_status(socket_fd);
 
     cleanup:
-    free(sender);
-    free(receiver);
-    free(subject);
+      free(receiver);
+      free(subject);
 
     return result;
 }
 
 // The server sends the message count first, determining how many subject lines to receive.
 static int handle_list(int socket_fd) {
-    char *username = NULL;
-    size_t capacity = 0;
 
-    int result = read_username("Username: ", &username, &capacity);
-    if (result != 1) {
-        free(username);
-        return result;
-    }
+    if (send_line(socket_fd, "LIST") == -1)
+      return -1;
 
-    if (send_line(socket_fd, "LIST") == -1 || send_line(socket_fd, username) == -1) {
-        free(username);
-        return -1;
-    }
-
-    free(username);
+    int result;
 
     char *response = NULL;
     size_t response_capacity = 0;
@@ -336,33 +321,21 @@ static int handle_list(int socket_fd) {
 
 // The stored message ends with a dot line, which marks the end of the server response.
 static int handle_read(int socket_fd) {
-    char *username = NULL;
-    size_t capacity = 0;
-
-    int result = read_username("Username: ", &username, &capacity);
-    if (result != 1) {
-        free(username);
-        return result;
-    }
 
     int message_number;
-    result = read_message_number(&message_number);
+    int result = read_message_number(&message_number);
 
     if (result != 1) {
-        free(username);
         return result;
     }
 
     char number_buffer[32];
     snprintf(number_buffer, sizeof(number_buffer), "%d", message_number);
 
-    if (send_line(socket_fd, "READ") == -1 || send_line(socket_fd, username) == -1 ||
+    if (send_line(socket_fd, "READ") == -1 ||
         send_line(socket_fd, number_buffer) == -1) {
-        free(username);
         return -1;
     }
-
-    free(username);
 
     char *response = NULL;
     size_t response_capacity = 0;
@@ -410,33 +383,20 @@ static int handle_read(int socket_fd) {
 }
 
 static int handle_delete(int socket_fd) {
-    char *username = NULL;
-    size_t capacity = 0;
-
-    int result = read_username("Username: ", &username, &capacity);
-    if (result != 1) {
-        free(username);
-        return result;
-    }
-
     int message_number;
-    result = read_message_number(&message_number);
+    int result = read_message_number(&message_number);
 
     if (result != 1) {
-        free(username);
         return result;
     }
 
     char number_buffer[32];
     snprintf(number_buffer, sizeof(number_buffer), "%d", message_number);
 
-    if (send_line(socket_fd, "DEL") == -1 || send_line(socket_fd, username) == -1 ||
+    if (send_line(socket_fd, "DEL") == -1 ||
         send_line(socket_fd, number_buffer) == -1) {
-        free(username);
         return -1;
     }
-
-    free(username);
 
     return receive_status(socket_fd);
 }

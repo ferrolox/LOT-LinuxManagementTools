@@ -379,22 +379,35 @@ static int send_subject(const int socket, const char *path) {
     return status;
 }
 
-static int handle_send(const int socket, const char *search_root) {
+static int handle_send(const int socket, const char *search_root, const char *sender) {
     Buffer line = {0}, mail = {0};
     char receiver[USER_MAX + 1] = {0};
     int valid = 1, status = -1;
 
-    for (int line_number = 0; line_number < 3; line_number++) {
+    // Add sender from session information.
+    if (!sender || !valid_user(sender))
+        goto cleanup;
+
+    if (append(&mail, sender, strlen(sender)) || append(&mail, "\n", 1))
+        goto cleanup;
+
+    // Read receiver and subject.
+    for (int line_number = 0; line_number < 2; line_number++) {
         const int read_status = read_line(socket, &line,FIELD_MAX);
 
         if (read_status) goto cleanup;
-        if (line_number == 0 || line_number == 1) {
-            if (!valid_user(line.data ? line.data : "")) valid = 0;
-            if (line_number == 1 && valid) strcpy(receiver, line.data);
-        }
-        else if (line.length > SUBJECT_MAX) valid = 0;
+        if (line_number == 0) {
+            if (!valid_user(line.data ? line.data : ""))
+                valid = 0;
+            else
+                strcpy(receiver, line.data);
+            }
+            else if (line.length > SUBJECT_MAX) {
+                valid = 0;
+            }
 
-        if (append(&mail, line.data ? line.data : "", line.length) || append(&mail, "\n", 1)) goto cleanup;
+            if (append(&mail, line.data ? line.data : "", line.length) || append(&mail, "\n", 1))
+                goto cleanup;
     }
 
     // Continue consuming the body even when metadata is invalid to keep the protocol synchronized.
@@ -415,20 +428,14 @@ cleanup:
 }
 
 
-static int handle_list(const int socket, const char *search_root) {
+static int handle_list(const int socket, const char *search_root, const char *username) {
     char directory[PATH_MAX];
 
-    Buffer user = {0};
     MailFile *files = NULL;
-    const char *username = NULL;
 
     size_t file_count = 0;
     int status = -1;
     bool locked = false;
-
-    if (read_line(socket, &user, FIELD_MAX)) goto cleanup;
-
-    username = user.data ? user.data : "";
 
     if (!valid_user(username) || lock_user_inbox(username) != 0) goto cleanup;
 
@@ -454,7 +461,6 @@ cleanup:
 
     if (locked) unlock_user_inbox(username);
 
-    clear_buffer(&user);
     return status;
 }
 
@@ -476,20 +482,18 @@ static int parse_index(const char *number_string, size_t *message_index) {
 }
 
 // LIST, READ and DEL use the same sorted file list so their message numbers stay consistent.
-static int handle_read_delete(const int socket, const char *search_root, const int del) {
+
+static int handle_read_delete(const int socket, const char *search_root, const char *username, const int del) {
     char directory[PATH_MAX], path[PATH_MAX];
 
-    Buffer user = {0}, number = {0};
+    Buffer number = {0};
     MailFile *files = NULL;
-    const char *username = NULL;
 
     size_t file_count = 0, message_index = 0;
     int status = -1;
     bool locked = false;
 
-    if (read_line(socket, &user, FIELD_MAX) || read_line(socket, &number, FIELD_MAX)) goto cleanup;
-
-    username = user.data ? user.data : "";
+    if (read_line(socket, &number, FIELD_MAX)) goto cleanup;
 
     if (!valid_user(username) || parse_index(number.data, &message_index) || lock_user_inbox(username) != 0) goto cleanup;
 
@@ -538,7 +542,6 @@ cleanup:
 
     if (locked) unlock_user_inbox(username);
 
-    clear_buffer(&user);
     clear_buffer(&number);
 
     return status;
@@ -690,10 +693,10 @@ static void *handle_connection(void *argument) {
 
         if (!strcmp(command_string, "LOGIN")) command_status = handle_authentication(connection);
         else if (!connection->authenticated) command_status = reply(connection->socket, "ERR\n");
-        else if (!strcmp(command_string, "SEND")) command_status = handle_send(connection->socket, connection->search_root);
-        else if (!strcmp(command_string, "LIST")) command_status = handle_list(connection->socket, connection->search_root);
-        else if (!strcmp(command_string, "READ")) command_status = handle_read_delete(connection->socket, connection->search_root, 0);
-        else if (!strcmp(command_string, "DEL")) command_status = handle_read_delete(connection->socket, connection->search_root, 1);
+        else if (!strcmp(command_string, "SEND")) command_status = handle_send(connection->socket, connection->search_root, connection->username);
+        else if (!strcmp(command_string, "LIST")) command_status = handle_list(connection->socket, connection->search_root, connection->username);
+        else if (!strcmp(command_string, "READ")) command_status = handle_read_delete(connection->socket, connection->search_root, connection->username, 0);
+        else if (!strcmp(command_string, "DEL")) command_status = handle_read_delete(connection->socket, connection->search_root, connection->username,1);
         else if (!strcmp(command_string, "QUIT")) break;
         else command_status = reply(connection->socket, "ERR\n");
         if (command_status) break;
