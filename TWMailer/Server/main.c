@@ -1,4 +1,3 @@
-
 #define _POSIX_C_SOURCE 200809L
 
 #include <arpa/inet.h>
@@ -29,6 +28,7 @@
 #error "Unsupported operating system"
 #endif
 
+#include "authentication.h"
 #include "synchronization.h"
 
 #define FIELD_MAX 4096
@@ -47,8 +47,20 @@ typedef struct {
 
 typedef struct {
     int socket;
-    const char *root;
+    const char *search_root;
+    char username[9];
+    char address[INET_ADDRSTRLEN];
+    bool authenticated;
 } Connection;
+
+typedef struct {
+    char username[9];
+    char address[INET_ADDRSTRLEN];
+    int attempts;
+} LoginHistory;
+
+static LoginHistory *login_history = NULL;
+static size_t login_history_count = 0;
 
 static void print_error_and_exit(const bool use_errno, const char *message, ...) {
     if (use_errno) perror(message);
@@ -112,8 +124,8 @@ static int read_line(const int fd, Buffer *output, const size_t maximum_length) 
         const ssize_t bytes_received = recv(fd, &character, 1, 0);
 
         if (bytes_received < 0 && errno == EINTR) continue;
-        if (bytes_received == 0) return 1;
         if (bytes_received < 0) return -1;
+        if (bytes_received == 0) return 1;
 
         if (character == '\n') {
             if (output->length && output->data[output->length - 1] == '\r') {
@@ -160,8 +172,8 @@ static int valid_user(const char *username) {
     return 1;
 }
 
-static int construct_directory_path(char *destination, const size_t destination_size, const char *root, const char *username) {
-    const int written_length = snprintf(destination, destination_size, "%s/%s", root, username);
+static int construct_directory_path(char *destination, const size_t destination_size, const char *search_root, const char *username) {
+    const int written_length = snprintf(destination, destination_size, "%s/%s", search_root, username);
 
     return written_length >= 0 && (size_t) written_length < destination_size ? 0 : -1;
 }
@@ -280,16 +292,14 @@ static int write_all_file(const int fd, const char *data, size_t remaining_lengt
 }
 
 // Write to a temporary file first so incomplete messages are not exposed as valid mail files.
-static int save_mail(const char *root, const char *receiver, const Buffer *mail) {
+static int save_mail(const char *search_root, const char *receiver, const Buffer *mail) {
     if (lock_user_inbox(receiver) != 0) return -1;
 
     char directory[PATH_MAX], temporary_file[PATH_MAX] = {0}, final_file[PATH_MAX];
     int result = -1;
     int fd = -1;
 
-    if (construct_directory_path(directory, sizeof(directory), root, receiver)
-        || mkdir_if_missing(directory))
-        goto cleanup;
+    if (construct_directory_path(directory, sizeof(directory), search_root, receiver) || mkdir_if_missing(directory)) goto cleanup;
 
     MailFile *files = NULL;
     size_t file_count = 0;
@@ -340,7 +350,7 @@ cleanup:
 }
 
 // The subject is the third line of each stored message, after sender and receiver.
-static int send_subject(const int client, const char *path) {
+static int send_subject(const int socket, const char *path) {
     FILE *file = fopen(path, "rb");
 
     if (!file) return -1;
@@ -359,22 +369,22 @@ static int send_subject(const int client, const char *path) {
         }
     }
 
-    int status = send_all(client, line, (size_t) line_length);
+    int status = send_all(socket, line, (size_t) line_length);
 
-    if (line_length == 0 || line[line_length - 1] != '\n') status = status ? status : reply(client, "\n");
+    if (line_length == 0 || line[line_length - 1] != '\n') status = status ? status : reply(socket, "\n");
 
     free(line);
     fclose(file);
     return status;
 }
 
-static int handle_send(const int client, const char *root) {
+static int handle_send(const int socket, const char *search_root) {
     Buffer line = {0}, mail = {0};
     char receiver[USER_MAX + 1] = {0};
     int valid = 1, status = -1;
 
     for (int line_number = 0; line_number < 3; line_number++) {
-        const int read_status = read_line(client, &line,FIELD_MAX);
+        const int read_status = read_line(socket, &line,FIELD_MAX);
 
         if (read_status) goto cleanup;
         if (line_number == 0 || line_number == 1) {
@@ -388,14 +398,14 @@ static int handle_send(const int client, const char *root) {
 
     // Continue consuming the body even when metadata is invalid to keep the protocol synchronized.
     for (;;) {
-        if (read_line(client, &line, 0)) goto cleanup;
+        if (read_line(socket, &line, 0)) goto cleanup;
         if (line.length == 1 && line.data[0] == '.') break;
         if (valid && (append(&mail, line.data ? line.data : "", line.length) || append(&mail, "\n", 1))) goto cleanup;
     }
 
     if (valid && append(&mail, ".\n", 2)) goto cleanup;
 
-    status = reply(client, valid && save_mail(root, receiver, &mail) == 0 ? "OK\n" : "ERR\n");
+    status = reply(socket, valid && save_mail(search_root, receiver, &mail) == 0 ? "OK\n" : "ERR\n");
 
 cleanup:
     clear_buffer(&line);
@@ -404,7 +414,7 @@ cleanup:
 }
 
 
-static int handle_list(const int client, const char *root) {
+static int handle_list(const int socket, const char *search_root) {
     char directory[PATH_MAX];
 
     Buffer user = {0};
@@ -415,7 +425,7 @@ static int handle_list(const int client, const char *root) {
     int status = -1;
     bool locked = false;
 
-    if (read_line(client, &user, FIELD_MAX)) goto cleanup;
+    if (read_line(socket, &user, FIELD_MAX)) goto cleanup;
 
     username = user.data ? user.data : "";
 
@@ -423,18 +433,17 @@ static int handle_list(const int client, const char *root) {
 
     locked = true;
 
-    if (construct_directory_path(directory, sizeof(directory), root, username) || list_files(directory, &files, &file_count))
-        goto cleanup;
+    if (construct_directory_path(directory, sizeof(directory), search_root, username) || list_files(directory, &files, &file_count)) goto cleanup;
 
     char message_count[64];
     const int written_length = snprintf(message_count, sizeof(message_count), "%zu\n", file_count);
 
-    if (written_length < 0 || (size_t) written_length >= sizeof(message_count) || send_all(client, message_count, (size_t) written_length)) goto cleanup;
+    if (written_length < 0 || (size_t) written_length >= sizeof(message_count) || send_all(socket, message_count, (size_t) written_length)) goto cleanup;
 
     for (size_t file_index = 0; file_index < file_count; file_index++) {
         char message_path[PATH_MAX];
 
-        if (path_for(message_path, sizeof(message_path), directory, files[file_index].name) || send_subject(client, message_path)) goto cleanup;
+        if (path_for(message_path, sizeof(message_path), directory, files[file_index].name) || send_subject(socket, message_path)) goto cleanup;
     }
 
     status = 0;
@@ -466,8 +475,7 @@ static int parse_index(const char *number_string, size_t *message_index) {
 }
 
 // LIST, READ and DEL use the same sorted file list so their message numbers stay consistent.
-
-static int handle_read_delete(const int client, const char *root, const int del) {
+static int handle_read_delete(const int socket, const char *search_root, const int del) {
     char directory[PATH_MAX], path[PATH_MAX];
 
     Buffer user = {0}, number = {0};
@@ -478,7 +486,7 @@ static int handle_read_delete(const int client, const char *root, const int del)
     int status = -1;
     bool locked = false;
 
-    if (read_line(client, &user, FIELD_MAX) || read_line(client, &number, FIELD_MAX)) goto cleanup;
+    if (read_line(socket, &user, FIELD_MAX) || read_line(socket, &number, FIELD_MAX)) goto cleanup;
 
     username = user.data ? user.data : "";
 
@@ -486,26 +494,24 @@ static int handle_read_delete(const int client, const char *root, const int del)
 
     locked = true;
 
-    if (construct_directory_path(directory, sizeof(directory), root, username)
+    if (construct_directory_path(directory, sizeof(directory), search_root, username)
         || list_files(directory, &files, &file_count)
         || message_index > file_count
         || path_for(path, sizeof(path), directory, files[message_index - 1].name)) {
-        status = reply(client, "ERR\n");
+        status = reply(socket, "ERR\n");
         goto cleanup;
     }
 
-    if (del) {
-        status = reply(client, unlink(path) == 0 ? "OK\n" : "ERR\n");
-    }
+    if (del) status = reply(socket, unlink(path) == 0 ? "OK\n" : "ERR\n");
     else {
         const int fd = open(path, O_RDONLY);
 
         if (fd < 0) {
-            status = reply(client, "ERR\n");
+            status = reply(socket, "ERR\n");
             goto cleanup;
         }
 
-        if (reply(client, "OK\n")) {
+        if (reply(socket, "OK\n")) {
             close(fd);
             goto cleanup;
         }
@@ -517,7 +523,7 @@ static int handle_read_delete(const int client, const char *root, const int del)
         while ((bytes_read = read(fd, buffer, sizeof(buffer))) != 0) {
             if (bytes_read < 0 && errno == EINTR) continue;
 
-            if (bytes_read < 0 || send_all(client, buffer, (size_t) bytes_read)) {
+            if (bytes_read < 0 || send_all(socket, buffer, (size_t) bytes_read)) {
                 status = -1;
                 break;
             }
@@ -537,6 +543,140 @@ cleanup:
     return status;
 }
 
+static int handle_authentication(Connection *connection) {
+    int status = -1;
+    bool locked = false;
+    FILE *blacklist = NULL;
+
+    Buffer username = {0};
+    Buffer password = {0};
+
+    if (connection->authenticated) return 0;
+    if (!connection->address[0]) goto cleanup;
+
+    if (lock_authorization_registry() != 0) goto cleanup;
+    locked = true;
+
+    blacklist = fopen("blacklist.txt", "r");
+
+    if (blacklist == NULL && errno != ENOENT) {
+        perror("fopen");
+        goto cleanup;
+    }
+
+    const time_t current_time = time(NULL);
+    if (current_time == (time_t) - 1) goto cleanup;
+
+    if (blacklist != NULL) {
+        char entry[256];
+        while (fgets(entry, sizeof(entry), blacklist)) {
+            char *separator = strchr(entry, '@');
+
+            if (separator == NULL) continue;
+
+            *separator = '\0';
+
+            char *end;
+            const long long expiration = strtoll(separator + 1, &end, 10);
+
+            if (end == separator + 1 || (*end != '\n' && *end != '\0')) continue;
+            if (strcmp(entry, connection->address) == 0 && expiration > (long long)current_time) goto cleanup;
+        }
+
+        if (ferror(blacklist)) {
+            perror("fgets-blacklist");
+            goto cleanup;
+        }
+
+        if (fclose(blacklist) != 0) {
+            blacklist = NULL;
+            perror("fclose-blacklist");
+            goto cleanup;
+        }
+
+        blacklist = NULL;
+    }
+
+    if (read_line(connection->socket, &username, FIELD_MAX) || read_line(connection->socket, &password, FIELD_MAX)) goto cleanup;
+    if (username.data == NULL || !valid_user(username.data)) goto cleanup;
+
+    unlock_authorization_registry();
+    locked = false;
+
+    if (authenticate(URI, username.data, password.data) != LDAP_SUCCESS) {
+        fprintf(stderr, "Authentication failed for user '%s'.\n", username.data);
+
+        if (lock_authorization_registry() != 0) goto cleanup;
+        locked = true;
+
+        size_t i;
+
+        for (i = 0; i < login_history_count; i++) {
+            if (strcmp(login_history[i].username, username.data) == 0
+                && strcmp(login_history[i].address, connection->address) == 0)
+                break;
+        }
+
+        if (i == login_history_count) {
+            LoginHistory *new_history = realloc(
+                login_history,
+                (login_history_count + 1) * sizeof(LoginHistory)
+            );
+
+            if (new_history == NULL) {
+                perror("realloc");
+                goto cleanup;
+            }
+
+            login_history = new_history;
+
+            strcpy(login_history[i].username, username.data);
+            strcpy(login_history[i].address, connection->address);
+            login_history[i].attempts = 0;
+
+            login_history_count++;
+        }
+
+        login_history[i].attempts++;
+
+        if (login_history[i].attempts >= 3) {
+            blacklist = fopen("blacklist.txt", "a");
+
+            if (blacklist == NULL) {
+                perror("fopen-blacklist");
+                goto cleanup;
+            }
+
+            if (fprintf(blacklist, "%s@%lld\n", connection->address, (long long)(time(NULL) + 60)) < 0) {
+                perror("fprintf-blacklist");
+                goto cleanup;
+            }
+        }
+
+        goto cleanup;
+    }
+
+    status = 0;
+    connection->authenticated = true;
+    strcpy(connection->username, username.data);
+
+cleanup:
+    if (locked) unlock_authorization_registry();
+    if (blacklist != NULL) {
+        if (fclose(blacklist) != 0) {
+            perror("fclose-blacklist");
+            status = -1;
+        }
+    }
+
+    clear_buffer(&username);
+    clear_buffer(&password);
+
+    if (!status) reply(connection->socket, "OK\n");
+    else reply(connection->socket, "ERR\n");
+
+    return status;
+}
 
 // Each client can issue multiple commands over one connection until QUIT or a communication error.
 static void *handle_connection(void *argument) {
@@ -547,12 +687,12 @@ static void *handle_connection(void *argument) {
         const char *command_string = command.data ? command.data : "";
         int command_status;
 
-        // TODO: Implement Login Handling.
-
-        if (!strcmp(command_string, "SEND")) command_status = handle_send(connection->socket, connection->root);
-        else if (!strcmp(command_string, "LIST")) command_status = handle_list(connection->socket, connection->root);
-        else if (!strcmp(command_string, "READ")) command_status = handle_read_delete(connection->socket, connection->root, 0);
-        else if (!strcmp(command_string, "DEL")) command_status = handle_read_delete(connection->socket, connection->root, 1);
+        if (!strcmp(command_string, "LOGIN")) command_status = handle_authentication(connection);
+        else if (!connection->authenticated) command_status = reply(connection->socket, "ERR\n");
+        else if (!strcmp(command_string, "SEND")) command_status = handle_send(connection->socket, connection->search_root);
+        else if (!strcmp(command_string, "LIST")) command_status = handle_list(connection->socket, connection->search_root);
+        else if (!strcmp(command_string, "READ")) command_status = handle_read_delete(connection->socket, connection->search_root, 0);
+        else if (!strcmp(command_string, "DEL")) command_status = handle_read_delete(connection->socket, connection->search_root, 1);
         else if (!strcmp(command_string, "QUIT")) break;
         else command_status = reply(connection->socket, "ERR\n");
         if (command_status) break;
@@ -578,11 +718,14 @@ int main(const int argc, char **argv) {
     if (errno || !*argv[1] || *port_end || port < 1 || port > 65535) print_error_and_exit(false, "Invalid port (1-65535)\n");
     if (mkdir_if_missing(argv[2])) print_error_and_exit(true, "mail spool directory");
 
-    const int server = socket(AF_INET,SOCK_STREAM, 0);
+    const int listening_socket = socket(AF_INET, SOCK_STREAM, 0);
 
-    if (server < 0) print_error_and_exit(true, "socket");
+    if (listening_socket < 0) print_error_and_exit(true, "socket");
+    if (setsockopt(listening_socket, SOL_SOCKET, SO_REUSEADDR, &(int){1}, sizeof(int)) < 0) {
+        close(listening_socket);
 
-    setsockopt(server,SOL_SOCKET,SO_REUSEADDR, &(int){1}, sizeof(int));
+        print_error_and_exit(true, "setsockopt");
+    }
 
     struct sockaddr_in address = {0};
     address.sin_family = AF_INET;
@@ -590,8 +733,8 @@ int main(const int argc, char **argv) {
     address.sin_port = htons((uint16_t)port);
 
     // Bind to all IPv4 interfaces and listen for incoming connections.
-    if (bind(server, (struct sockaddr *) &address, sizeof(address)) < 0 || listen(server, 5) < 0) {
-        close(server);
+    if (bind(listening_socket, (struct sockaddr *) &address, sizeof(address)) < 0 || listen(listening_socket, 5) < 0) {
+        close(listening_socket);
 
         print_error_and_exit(true, "bind/listen");
     }
@@ -600,9 +743,12 @@ int main(const int argc, char **argv) {
     fflush(stdout);
 
     for (;;) {
-        const int client = accept(server, NULL, NULL);
+        struct sockaddr_in client_information;
+        socklen_t length = sizeof(client_information);
 
-        if (client < 0) {
+        const int socket = accept(listening_socket, (struct sockaddr *) &client_information, &length);
+
+        if (socket < 0) {
             if (errno == EINTR) continue;
 
             perror("accept");
@@ -612,126 +758,36 @@ int main(const int argc, char **argv) {
         Connection *connection = malloc(sizeof(Connection));
 
         if (!connection) {
-            close(client);
+            close(socket);
             continue;
         }
 
-        connection->socket = client;
-        connection->root = argv[2];
+        if (inet_ntop(AF_INET, &client_information.sin_addr, connection->address, sizeof(connection->address)) == NULL) {
+            perror("inet_ntop");
 
-        pthread_t client_thread;
-        const int thread_status = pthread_create(&client_thread, NULL, handle_connection, connection);
+            free(connection);
+            close(socket);
+
+            continue;
+        }
+
+        connection->socket = socket;
+        connection->search_root = argv[2];
+        connection->username[0] = '\0';
+        connection->authenticated = false;
+
+        pthread_t thread;
+        const int thread_status = pthread_create(&thread, NULL, handle_connection, connection);
 
         if (thread_status != 0) {
             fprintf(stderr, "pthread_create: %s\n", strerror(thread_status));
 
             free(connection);
-            close(client);
+            close(socket);
 
             continue;
         }
 
-        pthread_detach(client_thread);
+        pthread_detach(thread);
     }
 }
-
-/* LDAP-Code für main
-    const char *user = getenv("ldapuser");
-    const char *password = getenv("ldappw");
-
-    char input[256] = {0};
-    char dn[256];
-
-    LDAP *handle = NULL;
-    LDAPMessage *result = NULL;
-
-    char uid[] = "uid";
-    char cn[] = "cn";
-
-    char *attributes[] = {
-        uid,
-        cn,
-        NULL
-    };
-
-    int rc;
-
-    // Read username from command line
-    if (argc >= 3 && strcmp(argv[1], "--user") == 0)
-    {
-        user = argv[2];
-    }
-
-    // Read password interactively
-    if (argc == 4 && strcmp(argv[3], "--pw") == 0)
-    {
-        if (read_password(input, sizeof(input)) != 0)
-        {
-            fprintf(stderr, "Password input failed\n");
-
-            return EXIT_FAILURE;
-        }
-
-        password = input;
-    }
-
-    // Build Distinguished Name
-    rc = myldap_build_dn(
-        user ? user : "",
-        dn,
-        sizeof(dn)
-    );
-
-    // Establish connection
-    if (rc == LDAP_SUCCESS)
-    {
-        rc = myldap_connect(
-            &handle,
-            MYLDAP_URI
-        );
-    }
-
-    // Authenticate
-    if (rc == LDAP_SUCCESS)
-    {
-        rc = myldap_bind(
-            handle,
-            dn,
-            password ? password : ""
-        );
-    }
-
-    // Perform search
-    if (rc == LDAP_SUCCESS)
-    {
-        rc = myldap_search(
-            handle,
-            MYLDAP_BASE,
-            MYLDAP_FILTER,
-            attributes,
-            &result
-        );
-    }
-
-    // Print results or error
-    if (rc == LDAP_SUCCESS)
-    {
-        myldap_print_results(handle, result);
-    }
-    else
-    {
-        fprintf(
-            stderr,
-            "LDAP error: %s\n",
-            ldap_err2string(rc)
-        );
-    }
-
-    // Cleanup
-    myldap_free_results(result);
-    myldap_disconnect(handle);
-
-    return rc == LDAP_SUCCESS
-        ? EXIT_SUCCESS
-        : EXIT_FAILURE;
- */
