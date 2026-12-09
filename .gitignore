@@ -4,4 +4,6 @@
 TWMailerServer
 TWMailerClient
 
+blacklist.txt
+
 *.zip
