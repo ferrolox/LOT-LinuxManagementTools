@@ -44,19 +44,6 @@ static int read_input(const char *prompt, char **buffer, size_t *capacity) {
     return 1;
 }
 
-// Validate usernames locally to avoid sending requests the server would reject.
-static int valid_user(const char *username) {
-    const size_t length = strlen(username);
-
-    if (length == 0 || length > USER_MAX) return 0;
-
-    for (size_t i = 0; i < length; i++) {
-        if (!((username[i] >= 'a' && username[i] <= 'z') || (username[i] >= '0' && username[i] <= '9'))) return 0;
-    }
-
-    return 1;
-}
-
 static int read_username(const char *prompt, char **username, size_t *capacity) {
     const int result = read_input(prompt, username, capacity);
 
