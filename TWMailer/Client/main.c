@@ -360,7 +360,7 @@ static int handle_list(const int client_socket) {
     }
 
     if (count == 0) {
-        printf("Inbox is empty or user does not exist.\n");
+        printf("Inbox is empty.\n");
         status = 0;
         goto cleanup;
     }
