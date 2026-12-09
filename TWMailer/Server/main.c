@@ -20,6 +20,7 @@
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <time.h>
 
 #ifdef __APPLE__
 #define SEND_FLAGS 0
@@ -573,7 +574,7 @@ static int handle_authentication(Connection *connection) {
     Buffer username = {0};
     Buffer password = {0};
 
-    if (connection->authenticated) return 0;
+    if (connection->authenticated) return reply(connection->socket, "OK\n");
     if (!connection->address[0]) goto cleanup;
 
     if (lock_authorization_registry() != 0) goto cleanup;
@@ -619,15 +620,13 @@ static int handle_authentication(Connection *connection) {
         blacklist = NULL;
     }
 
-    if (read_line(connection->socket, &username, FIELD_MAX) || read_line(connection->socket, &password, FIELD_MAX)) goto cleanup;
-    if (username.data == NULL || !validate_user(username.data)) goto cleanup;
-
     unlock_authorization_registry();
     locked = false;
 
-    if (password.data == NULL ||
-    password.length == 0 ||
-    authenticate(URI, username.data, password.data) != LDAP_SUCCESS) {
+    if (read_line(connection->socket, &username, FIELD_MAX) || read_line(connection->socket, &password, FIELD_MAX)) goto cleanup;
+    if (username.data == NULL || !validate_user(username.data)) goto cleanup;
+
+    if (password.data == NULL || password.length == 0 || authenticate(URI, username.data, password.data) != LDAP_SUCCESS) {
         fprintf(stderr, "Authentication failed for user '%s'.\n", username.data);
 
         if (lock_authorization_registry() != 0) goto cleanup;
@@ -636,16 +635,11 @@ static int handle_authentication(Connection *connection) {
         size_t i;
 
         for (i = 0; i < login_history_count; i++) {
-            if (strcmp(login_history[i].username, username.data) == 0
-                && strcmp(login_history[i].address, connection->address) == 0)
-                break;
+            if (strcmp(login_history[i].username, username.data) == 0 && strcmp(login_history[i].address, connection->address) == 0) break;
         }
 
         if (i == login_history_count) {
-            LoginHistory *new_history = realloc(
-                login_history,
-                (login_history_count + 1) * sizeof(LoginHistory)
-            );
+            LoginHistory *new_history = realloc(login_history,(login_history_count + 1) * sizeof(LoginHistory));
 
             if (new_history == NULL) {
                 perror("realloc");
@@ -783,6 +777,7 @@ int main(const int argc, char **argv) {
             continue;
         }
 
+        // Convert the client's IP address to a string for logging and blacklist checks.
         if (inet_ntop(AF_INET, &client_information.sin_addr, connection->address, sizeof(connection->address)) == NULL) {
             perror("inet_ntop");
 
