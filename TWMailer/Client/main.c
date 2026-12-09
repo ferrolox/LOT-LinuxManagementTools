@@ -244,11 +244,6 @@ static int handle_login(const int client_socket) {
         goto cleanup;
     }
 
-    if (send_line(client_socket, "LOGIN") == -1 || send_line(client_socket, username) == -1 || send_line(client_socket, password) == -1) {
-        result = -1;
-        goto cleanup;
-    }
-
     if (send_line(client_socket, "LOGIN") != 0 || send_line(client_socket, username) != 0 || send_line(client_socket, password) != 0) {
         result = -1;
         goto cleanup;
