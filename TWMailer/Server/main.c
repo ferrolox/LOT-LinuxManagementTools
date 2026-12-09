@@ -572,14 +572,25 @@ cleanup:
 static int handle_authentication(Connection *connection) {
     int status = -1;
     bool locked = false;
+    bool communication_error = false;
     FILE *blacklist = NULL;
 
     Buffer username = {0};
     Buffer password = {0};
 
-    if (connection->authenticated) return reply(connection->socket, "OK\n");
+    if (read_line(connection->socket, &username, FIELD_MAX) || read_line(connection->socket, &password, FIELD_MAX)) {
+        communication_error = true;
+        goto cleanup;
+    }
+
+    if (connection->authenticated) {
+        status = 0;
+        goto cleanup;
+    }
+
     if (!connection->address[0]) goto cleanup;
 
+    if (username.data == NULL || !validate_user(username.data)) goto cleanup;
     if (lock_authorization_registry() != 0) goto cleanup;
     locked = true;
 
@@ -591,10 +602,11 @@ static int handle_authentication(Connection *connection) {
     }
 
     const time_t current_time = time(NULL);
-    if (current_time == (time_t) - 1) goto cleanup;
 
+    if (current_time == (time_t)-1) goto cleanup;
     if (blacklist != NULL) {
         char entry[256];
+
         while (fgets(entry, sizeof(entry), blacklist)) {
             char *separator = strchr(entry, '@');
 
@@ -623,17 +635,16 @@ static int handle_authentication(Connection *connection) {
         blacklist = NULL;
     }
 
-    unlock_authorization_registry();
-    locked = false;
+    if (unlock_authorization_registry() != 0) {
+        locked = false;
+        fprintf(stderr, "Failed to unlock authorization registry\n");
+        goto cleanup;
+    }
 
-    if (read_line(connection->socket, &username, FIELD_MAX) || read_line(connection->socket, &password, FIELD_MAX)) goto cleanup;
-    if (username.data == NULL || !validate_user(username.data)) goto cleanup;
+    locked = false;
 
     if (password.data == NULL || password.length == 0 || authenticate(URI, username.data, password.data) != LDAP_SUCCESS) {
         fprintf(stderr, "Authentication failed for user '%s'.\n", username.data);
-
-        if (read_line(connection->socket, &username, FIELD_MAX) || read_line(connection->socket, &password, FIELD_MAX)) goto cleanup;
-        if (username.data == NULL || !validate_user(username.data)) goto cleanup;
 
         if (lock_authorization_registry() != 0) goto cleanup;
         locked = true;
@@ -645,7 +656,7 @@ static int handle_authentication(Connection *connection) {
         }
 
         if (i == login_history_count) {
-            LoginHistory *new_history = realloc(login_history,(login_history_count + 1) * sizeof(LoginHistory));
+            LoginHistory *new_history = realloc(login_history, (login_history_count + 1) * sizeof(LoginHistory));
 
             if (new_history == NULL) {
                 perror("realloc");
@@ -656,6 +667,7 @@ static int handle_authentication(Connection *connection) {
 
             strcpy(login_history[i].username, username.data);
             strcpy(login_history[i].address, connection->address);
+
             login_history[i].attempts = 0;
 
             login_history_count++;
@@ -671,7 +683,10 @@ static int handle_authentication(Connection *connection) {
                 goto cleanup;
             }
 
-            if (fprintf(blacklist, "%s@%lld\n", connection->address, (long long)(time(NULL) + 60)) < 0) {
+            const time_t ban_time = time(NULL);
+            if (ban_time == (time_t)-1) goto cleanup;
+
+            if (fprintf(blacklist, "%s@%lld\n", connection->address, (long long)ban_time + 60) < 0) {
                 perror("fprintf-blacklist");
                 goto cleanup;
             }
@@ -691,12 +706,11 @@ static int handle_authentication(Connection *connection) {
     locked = true;
 
     for (size_t i = 0; i < login_history_count; i++) {
-        if (strcmp(login_history[i].username, username.data) == 0
-            && strcmp(login_history[i].address, connection->address) == 0) {
+        if (strcmp(login_history[i].username, username.data) == 0 && strcmp(login_history[i].address, connection->address) == 0) {
 
             login_history[i].attempts = 0;
             break;
-            }
+        }
     }
 
     status = 0;
@@ -704,7 +718,6 @@ static int handle_authentication(Connection *connection) {
     strcpy(connection->username, username.data);
 
 cleanup:
-    if (locked) unlock_authorization_registry();
     if (blacklist != NULL) {
         if (fclose(blacklist) != 0) {
             perror("fclose-blacklist");
@@ -712,9 +725,12 @@ cleanup:
         }
     }
 
+    if (locked) unlock_authorization_registry();
+
     clear_buffer(&username);
     clear_buffer(&password);
 
+    if (communication_error) return -1;
     return reply(connection->socket, status == 0 ? "OK\n" : "ERR\n");
 }
 
