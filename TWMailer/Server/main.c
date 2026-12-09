@@ -160,7 +160,7 @@ static int reply(const int fd, const char *message) {
 }
 
 // Validate usernames before using them to construct filesystem paths.
-static int valid_user(const char *username) {
+static int validate_user(const char *username) {
     const size_t username_length = strlen(username);
 
     if (!username_length || username_length > USER_MAX) return 0;
@@ -385,11 +385,8 @@ static int handle_send(const int socket, const char *search_root, const char *se
     int valid = 1, status = -1;
 
     // Add sender from session information.
-    if (!sender || !valid_user(sender))
-        goto cleanup;
-
-    if (append(&mail, sender, strlen(sender)) || append(&mail, "\n", 1))
-        goto cleanup;
+    if (!sender || !validate_user(sender)) goto cleanup;
+    if (append(&mail, sender, strlen(sender)) || append(&mail, "\n", 1)) goto cleanup;
 
     // Read receiver and subject.
     for (int line_number = 0; line_number < 2; line_number++) {
@@ -397,7 +394,7 @@ static int handle_send(const int socket, const char *search_root, const char *se
 
         if (read_status) goto cleanup;
         if (line_number == 0) {
-            if (!valid_user(line.data ? line.data : ""))
+            if (!validate_user(line.data ? line.data : ""))
                 valid = 0;
             else
                 strcpy(receiver, line.data);
@@ -427,7 +424,6 @@ cleanup:
     return status;
 }
 
-
 static int handle_list(const int socket, const char *search_root, const char *username) {
     char directory[PATH_MAX];
 
@@ -437,7 +433,7 @@ static int handle_list(const int socket, const char *search_root, const char *us
     int status = -1;
     bool locked = false;
 
-    if (!valid_user(username) || lock_user_inbox(username) != 0) goto cleanup;
+    if (!validate_user(username) || lock_user_inbox(username) != 0) goto cleanup;
 
     locked = true;
 
@@ -510,7 +506,7 @@ static int handle_read_delete(const int socket, const char *search_root, const c
 
     if (read_line(socket, &number, FIELD_MAX)) goto cleanup;
 
-    if (!valid_user(username) || parse_index(number.data, &message_index) || lock_user_inbox(username) != 0) goto cleanup;
+    if (!validate_user(username) || parse_index(number.data, &message_index) || lock_user_inbox(username) != 0) goto cleanup;
 
     locked = true;
 
@@ -624,7 +620,7 @@ static int handle_authentication(Connection *connection) {
     }
 
     if (read_line(connection->socket, &username, FIELD_MAX) || read_line(connection->socket, &password, FIELD_MAX)) goto cleanup;
-    if (username.data == NULL || !valid_user(username.data)) goto cleanup;
+    if (username.data == NULL || !validate_user(username.data)) goto cleanup;
 
     unlock_authorization_registry();
     locked = false;
