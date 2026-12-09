@@ -51,6 +51,7 @@ static int read_username(const char *prompt, char **username, size_t *capacity) 
 static int read_password(const char *prompt, char **password, size_t *capacity) {
     struct termios default_configuration, modified_configuration;
 
+    // Save the terminal configuration so password input can be hidden and the original settings restored afterwards.
     if (tcgetattr(STDIN_FILENO, &default_configuration) == -1) {
         perror("tcgetattr");
         return -1;
@@ -59,6 +60,7 @@ static int read_password(const char *prompt, char **password, size_t *capacity) 
     modified_configuration = default_configuration;
     modified_configuration.c_lflag &= (tcflag_t) ~ECHO;
 
+    // Disable terminal echo so the password is not displayed while being entered.
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &modified_configuration) == -1) {
         perror("tcsetattr");
         return -1;
@@ -66,6 +68,7 @@ static int read_password(const char *prompt, char **password, size_t *capacity) 
 
     const int result = read_input(prompt, password, capacity);
 
+    // Restore the original terminal settings even when reading the password fails.
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &default_configuration) == -1) {
         perror("tcsetattr");
         printf("\n");
@@ -86,6 +89,7 @@ static int read_message_number(int *number) {
         goto cleanup;
     }
 
+    // Parse the input numerically so invalid characters and values outside the supported range can be rejected.
     errno = 0;
     char *end;
     const long value = strtol(input, &end, 10);
@@ -129,6 +133,7 @@ static int send_all(const int client_socket, const char *buffer, const size_t le
 }
 
 static int send_line(const int client_socket, const char *line) {
+    // The protocol uses newline-delimited fields, so each transmitted field gets its own terminator.
     if (send_all(client_socket, line, strlen(line)) != 0) return -1;
 
     return send_all(client_socket, "\n", 1);
@@ -201,6 +206,7 @@ static int receive_status(const int client_socket) {
 
     int result = read_line(client_socket, &response, &capacity);
 
+    // Interpret protocol status responses centrally so commands handle success and rejection consistently.
     if (result == 0) {
         if (strcmp(response, "OK") == 0) printf("Operation successful.\n");
         else if (strcmp(response, "ERR") == 0) {
@@ -244,6 +250,7 @@ static int handle_login(const int client_socket) {
         goto cleanup;
     }
 
+    // Send the command and its fields separately because the server reads each protocol field as a line.
     if (send_line(client_socket, "LOGIN") != 0 || send_line(client_socket, username) != 0 || send_line(client_socket, password) != 0) {
         result = -1;
         goto cleanup;
@@ -308,6 +315,7 @@ static int handle_send(const int client_socket) {
 
     printf("Enter your message. Enter a single '.' to finish:\n");
 
+    // Send each line separately to preserve line breaks without imposing a fixed message size.
     while (1) {
         result = read_input("", &line, &line_capacity);
 
@@ -323,6 +331,7 @@ static int handle_send(const int client_socket) {
         }
     }
 
+    // The dot line marks the end of the message body in the application protocol.
     if (send_line(client_socket, ".") != 0) {
         result = -1;
         goto cleanup;
@@ -350,6 +359,7 @@ static int handle_list(const int client_socket) {
     int result = read_line(client_socket, &response, &response_capacity);
     if (result != 0) goto cleanup;
 
+    // Validate the server-provided count before using it to determine how many responses must be read.
     errno = 0;
     char *end;
     const long count = strtol(response, &end, 10);
@@ -416,6 +426,7 @@ static int handle_read(const int client_socket) {
     printf("\n---------- MESSAGE ----------\n");
 
     /* The stored message ends with the dot line written by the server. */
+    // Read until the protocol terminator rather than relying on a predetermined message length.
     while (1) {
         result = read_line(client_socket, &response, &response_capacity);
 
@@ -467,6 +478,7 @@ static int connect_to_server(const char *ip, const char *port) {
 
     int client_socket = -1;
 
+    // DNS resolution can return multiple addresses, so each candidate is tried until a connection succeeds.
     for (const struct addrinfo *address = server_addresses; address != NULL; address = address->ai_next) {
         client_socket = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
 
@@ -516,6 +528,7 @@ static void command_loop(const int client_socket) {
             break;
         }
 
+        // Normalize commands so comparisons are case-insensitive without changing the protocol command names.
         for (size_t i = 0; command[i] != '\0'; i++) command[i] = (char) toupper((unsigned char) command[i]);
 
         printf("\n");
@@ -549,6 +562,7 @@ static void command_loop(const int client_socket) {
             }
         }
 
+        // Rejected operations can be retried, but a communication error makes the connection unusable.
         if (result == -1) {
             fprintf(stderr, "Communication error. Disconnecting.\n");
             break;
@@ -566,6 +580,7 @@ int main(const int argc, char *argv[]) {
         return EXIT_FAILURE;
     }
 
+    // Validate the port before attempting name resolution or opening a socket.
     errno = 0;
     char *end;
     const long port = strtol(argv[2], &end, 10);

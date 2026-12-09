@@ -19,6 +19,7 @@ static int build_dn(const char *user, char *dn, const size_t size) {
     // Validate username
     if (user[strspn(user, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")] != '\0') return LDAP_PARAM_ERROR;
 
+    // Construct the user's distinguished name from the LDAP directory structure.
     const int n = snprintf(dn, size, "uid=%s,ou=people," BASE, user);
 
     if (n < 0 || (size_t) n >= size) {
@@ -50,6 +51,7 @@ static int connect(LDAP **handle, const char *uri) {
 
     if (rc != LDAP_SUCCESS) return rc;
 
+    // Configure LDAPv3, network timeout and mandatory TLS certificate verification.
     if (ldap_set_option(ld, LDAP_OPT_PROTOCOL_VERSION, &version) != LDAP_OPT_SUCCESS
         || ldap_set_option(ld, LDAP_OPT_NETWORK_TIMEOUT, &timeout) != LDAP_OPT_SUCCESS
         || ldap_set_option(ld, LDAP_OPT_X_TLS_REQUIRE_CERT, &require_cert) != LDAP_OPT_SUCCESS) {
@@ -80,6 +82,7 @@ static int bind(LDAP *handle, const char *dn, const char *password) {
     credentials.bv_val = (char *) password;
     credentials.bv_len = strlen(password);
 
+    // Authenticate using the user's DN and supplied password.
     return ldap_sasl_bind_s(handle, dn, LDAP_SASL_SIMPLE, &credentials, NULL,NULL, NULL);
 }
 

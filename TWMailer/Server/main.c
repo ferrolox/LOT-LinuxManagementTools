@@ -47,6 +47,7 @@ typedef struct {
     char *name;
 } MailFile;
 
+// Each connection keeps its own authentication state and client information, allowing multiple clients to be handled independently.
 typedef struct {
     int socket;
     const char *search_root;
@@ -55,6 +56,7 @@ typedef struct {
     bool authenticated;
 } Connection;
 
+// Failed attempts are tracked per username and IP address rather than globally.
 typedef struct {
     char username[9];
     char address[INET_ADDRSTRLEN];
@@ -64,6 +66,7 @@ typedef struct {
 static LoginHistory *login_history = NULL;
 static size_t login_history_count = 0;
 
+// Centralize fatal startup errors so every failure terminates with a consistent message.
 static void print_error_and_exit(const bool use_errno, const char *message, ...) {
     if (use_errno) perror(message);
     else {
@@ -76,6 +79,7 @@ static void print_error_and_exit(const bool use_errno, const char *message, ...)
     exit(EXIT_FAILURE);
 }
 
+// Resetting the entire structure prevents stale lengths and capacities after freeing its allocation.
 static void clear_buffer(Buffer *buffer) {
     free(buffer->data);
     *buffer = (Buffer){0};
@@ -90,6 +94,7 @@ static int append(Buffer *buffer, const char *data, size_t data_length) {
     if (required_capacity > buffer->capacity) {
         size_t new_capacity = buffer->capacity ? buffer->capacity : 256;
 
+        // Doubling capacity reduces the number of reallocations when receiving larger messages.
         while (new_capacity < required_capacity) {
             if (new_capacity > SIZE_MAX / 2) {
                 new_capacity = required_capacity;
@@ -123,13 +128,16 @@ static int read_line(const int fd, Buffer *output, const size_t maximum_length) 
 
     for (;;) {
         char character;
+        // Reading one byte at a time prevents data from the next protocol field or command from being consumed.
         const ssize_t bytes_received = recv(fd, &character, 1, 0);
 
+        // Interrupted system calls are retried because no protocol data was necessarily received.
         if (bytes_received < 0 && errno == EINTR) continue;
         if (bytes_received < 0) return -1;
         if (bytes_received == 0) return 1;
 
         if (character == '\n') {
+            // Accept CRLF input as well as LF without retaining the carriage return in the field.
             if (output->length && output->data[output->length - 1] == '\r') {
                 output->data[--output->length] = '\0';
             }
@@ -156,6 +164,7 @@ static int send_all(const int fd, const char *data, size_t remaining_length) {
     return 0;
 }
 
+// Keep protocol responses consistent by routing them through the same complete-send implementation.
 static int reply(const int fd, const char *message) {
     return send_all(fd, message, strlen(message));
 }
@@ -166,6 +175,7 @@ static int validate_user(const char *username) {
 
     if (!username_length || username_length > USER_MAX) return 0;
 
+    // Restricting the character set prevents usernames from introducing path separators or traversal components.
     for (; *username; ++username) {
         if (!(*username >= 'a' && *username <= 'z') && !(*username >= '0' && *username <= '9')) {
             return 0;
@@ -174,6 +184,7 @@ static int validate_user(const char *username) {
     return 1;
 }
 
+// snprintf allows path construction to be checked for truncation before the resulting path is used.
 static int construct_directory_path(char *destination, const size_t destination_size, const char *search_root, const char *username) {
     const int written_length = snprintf(destination, destination_size, "%s/%s", search_root, username);
 
@@ -190,18 +201,21 @@ static int mkdir_if_missing(const char *directory_path) {
     return stat(directory_path, &directory_status) == 0 && S_ISDIR(directory_status.st_mode) ? 0 : -1;
 }
 
+// Compare numeric IDs rather than filenames so that message 10 follows message 9 instead of message 1.
 static int file_cmp(const void *left_entry, const void *right_entry) {
     const MailFile *left_file = left_entry, *right_file = right_entry;
 
     return (left_file->id > right_file->id) - (left_file->id < right_file->id);
 }
 
+// Each filename is allocated separately, so both the names and the containing array must be freed.
 static void free_files(MailFile *files, const size_t file_count) {
     for (size_t file_index = 0; file_index < file_count; file_index++) free(files[file_index].name);
 
     free(files);
 }
 
+// Ignore unrelated directory entries so only files following the server's message naming convention are considered.
 static int parse_filename(const char *filename, unsigned long long *message_id) {
     if (*filename < '0' || *filename > '9') return 0;
 
@@ -233,6 +247,7 @@ static int list_files(const char *directory, MailFile **result_files, size_t *re
 
         if (!parse_filename(directory_entry->d_name, &message_id)) continue;
 
+        // Grow the array only when necessary instead of allocating space for every possible directory entry.
         if (file_count == allocated_capacity) {
             const size_t new_capacity = allocated_capacity ? allocated_capacity * 2 : 8;
 
@@ -252,6 +267,7 @@ static int list_files(const char *directory, MailFile **result_files, size_t *re
             allocated_capacity = new_capacity;
         }
 
+        // Copy directory entry names because their storage is managed by readdir and reused on subsequent calls.
         files[file_count].name = strdup(directory_entry->d_name);
 
         if (!files[file_count].name) {
@@ -269,17 +285,20 @@ static int list_files(const char *directory, MailFile **result_files, size_t *re
         return -1;
     }
 
+    // Sorting by numeric ID makes message numbering independent of filesystem directory order.
     qsort(files, file_count, sizeof(*files), file_cmp);
     *result_files = files;
     *result_count = file_count;
     return 0;
 }
 
+// Keep path construction in one helper so all message-file paths receive the same truncation check.
 static int path_for(char *destination, const size_t destination_size, const char *directory, const char *filename) {
     const int written_length = snprintf(destination, destination_size, "%s/%s", directory, filename);
     return written_length >= 0 && (size_t) written_length < destination_size ? 0 : -1;
 }
 
+// write() can also complete only part of a request, so file contents require the same treatment as socket data.
 static int write_all_file(const int fd, const char *data, size_t remaining_length) {
     while (remaining_length) {
         const ssize_t bytes_written = write(fd, data, remaining_length);
@@ -295,6 +314,7 @@ static int write_all_file(const int fd, const char *data, size_t remaining_lengt
 
 // Write to a temporary file first so incomplete messages are not exposed as valid mail files.
 static int save_mail(const char *search_root, const char *receiver, const Buffer *mail) {
+    // Serialize writes to the same inbox so message IDs cannot be assigned concurrently.
     if (lock_user_inbox(receiver) != 0) return -1;
 
     char directory[PATH_MAX], temporary_file[PATH_MAX] = {0}, final_file[PATH_MAX];
@@ -308,6 +328,7 @@ static int save_mail(const char *search_root, const char *receiver, const Buffer
 
     if (list_files(directory, &files, &file_count)) goto cleanup;
 
+    // Since the list is sorted, the last entry contains the highest existing message ID.
     unsigned long long message_id = file_count ? files[file_count - 1].id : 0;
     free_files(files, file_count);
 
@@ -316,11 +337,13 @@ static int save_mail(const char *search_root, const char *receiver, const Buffer
     int written_length = snprintf(temporary_file, sizeof(temporary_file), "%s/.temporary_fileXXXXXX", directory);
     if (written_length < 0 || (size_t) written_length >= sizeof(temporary_file)) goto cleanup;
 
+    // mkstemp creates a unique temporary file, preventing concurrent writes from using the same filename.
     fd = mkstemp(temporary_file);
     if (fd < 0) goto cleanup;
 
     int write_status = write_all_file(fd, mail->data, mail->length);
 
+    // Flush file contents before publishing the message so a successful rename does not expose unwritten data.
     if (write_status == 0 && fsync(fd)) write_status = -1;
     if (close(fd)) write_status = -1;
     fd = -1;
@@ -337,6 +360,7 @@ static int save_mail(const char *search_root, const char *receiver, const Buffer
         } while (access(final_file, F_OK) == 0 && message_id != ULLONG_MAX);
 
         if (message_id == ULLONG_MAX && access(final_file, F_OK) == 0) write_status = -1;
+        // The rename exposes the completed message under its final name only after writing has finished.
         if (!write_status && rename(temporary_file, final_file)) write_status = -1;
     }
 
@@ -344,6 +368,7 @@ static int save_mail(const char *search_root, const char *receiver, const Buffer
     else result = 0;
 
 cleanup:
+    // Remove unfinished temporary files on every failure path so they cannot accumulate in the mailbox.
     if (fd >= 0) close(fd);
     if (result != 0 && temporary_file[0]) unlink(temporary_file);
 
@@ -361,6 +386,7 @@ static int send_subject(const int socket, const char *path) {
     size_t line_capacity = 0;
     ssize_t line_length = 0;
 
+    // Read exactly the first three fields because only the subject is needed for LIST.
     for (int line_number = 0; line_number < 3; line_number++) {
         line_length = getline(&line, &line_capacity, file);
 
@@ -412,9 +438,11 @@ static int handle_send(const int socket, const char *search_root, const char *se
     for (;;) {
         if (read_line(socket, &line, 0)) goto cleanup;
         if (line.length == 1 && line.data[0] == '.') break;
+        // The dot terminator marks the end of the body while allowing the message itself to span multiple lines.
         if (valid && (append(&mail, line.data ? line.data : "", line.length) || append(&mail, "\n", 1))) goto cleanup;
     }
 
+    // Store the terminator with the message so the original body boundary is preserved in the mailbox.
     if (valid && append(&mail, ".\n", 2)) goto cleanup;
 
     status = reply(socket, valid && save_mail(search_root, receiver, &mail) == 0 ? "OK\n" : "ERR\n");
@@ -434,6 +462,7 @@ static int handle_list(const int socket, const char *search_root, const char *us
     int status = -1;
     bool locked = false;
 
+    // Lock the inbox while collecting and sending its contents to prevent concurrent modifications.
     if (!validate_user(username) || lock_user_inbox(username) != 0) goto cleanup;
 
     locked = true;
@@ -443,8 +472,10 @@ static int handle_list(const int socket, const char *search_root, const char *us
     char message_count[64];
     const int written_length = snprintf(message_count, sizeof(message_count), "%zu\n", file_count);
 
+    // Send the count first so the client knows exactly how many subject lines to read.
     if (written_length < 0 || (size_t) written_length >= sizeof(message_count) || send_all(socket, message_count, (size_t) written_length)) goto cleanup;
 
+    // LIST transmits only subjects; clients request full message contents separately through READ.
     for (size_t file_index = 0; file_index < file_count; file_index++) {
         char message_path[PATH_MAX];
 
@@ -464,6 +495,7 @@ cleanup:
 static int parse_index(const char *number_string, size_t *message_index) {
     if (!number_string || !*number_string) return -1;
 
+    // Reject signs and other characters instead of relying on strtoull's more permissive parsing.
     for (const char *character = number_string; *character; character++) {
         if (*character < '0' || *character > '9') return -1;
     }
@@ -483,6 +515,7 @@ static int skip_first_line(const int fd) {
     char character;
     ssize_t bytes_read;
 
+    // Read until the sender field ends so READ returns the same remaining format stored by SEND.
     for (;;){
         bytes_read = read(fd, &character, 1);
 
@@ -507,6 +540,7 @@ static int handle_read_delete(const int socket, const char *search_root, const c
 
     if (read_line(socket, &number, FIELD_MAX)) goto cleanup;
 
+    // Use the same inbox lock for READ and DEL to prevent concurrent deletion or replacement of the selected message.
     if (!validate_user(username) || parse_index(number.data, &message_index) || lock_user_inbox(username) != 0) {
         status = reply(socket, "ERR\n");
         goto cleanup;
@@ -547,6 +581,7 @@ static int handle_read_delete(const int socket, const char *search_root, const c
         ssize_t bytes_read;
         status = 0;
 
+        // Stream the file instead of loading the entire message into memory.
         while ((bytes_read = read(fd, buffer, sizeof(buffer))) != 0) {
             if (bytes_read < 0 && errno == EINTR) continue;
 
@@ -569,6 +604,7 @@ cleanup:
     return status;
 }
 
+// The authorization mutex protects shared blacklist and login history data, but is released during LDAP communication.
 static int handle_authentication(Connection *connection) {
     int status = -1;
     bool locked = false;
@@ -578,6 +614,7 @@ static int handle_authentication(Connection *connection) {
     Buffer username = {0};
     Buffer password = {0};
 
+    // Credentials are read as separate protocol fields before any authentication checks are performed.
     if (read_line(connection->socket, &username, FIELD_MAX) || read_line(connection->socket, &password, FIELD_MAX)) {
         communication_error = true;
         goto cleanup;
@@ -607,6 +644,7 @@ static int handle_authentication(Connection *connection) {
     if (blacklist != NULL) {
         char entry[256];
 
+        // Check every stored entry because multiple IP addresses may be blacklisted independently.
         while (fgets(entry, sizeof(entry), blacklist)) {
             char *separator = strchr(entry, '@');
 
@@ -635,6 +673,7 @@ static int handle_authentication(Connection *connection) {
         blacklist = NULL;
     }
 
+    // LDAP can block on network communication, so it must not hold the authorization mutex.
     if (unlock_authorization_registry() != 0) {
         locked = false;
         fprintf(stderr, "Failed to unlock authorization registry\n");
@@ -651,11 +690,13 @@ static int handle_authentication(Connection *connection) {
 
         size_t i;
 
+        // Find the existing counter for this exact username/IP pair before creating a new entry.
         for (i = 0; i < login_history_count; i++) {
             if (strcmp(login_history[i].username, username.data) == 0 && strcmp(login_history[i].address, connection->address) == 0) break;
         }
 
         if (i == login_history_count) {
+            // realloc preserves the existing counters while extending the shared history array.
             LoginHistory *new_history = realloc(login_history, (login_history_count + 1) * sizeof(LoginHistory));
 
             if (new_history == NULL) {
@@ -676,6 +717,7 @@ static int handle_authentication(Connection *connection) {
         login_history[i].attempts++;
 
         if (login_history[i].attempts >= 3) {
+            // Append rather than overwrite so other active blacklist entries remain in effect.
             blacklist = fopen("blacklist.txt", "a");
 
             if (blacklist == NULL) {
@@ -696,6 +738,7 @@ static int handle_authentication(Connection *connection) {
                 goto cleanup;
             }
 
+            // Reset the counter after recording the temporary blacklist entry.
             login_history[i].attempts = 0;
         }
 
@@ -705,6 +748,7 @@ static int handle_authentication(Connection *connection) {
     if (lock_authorization_registry() != 0) goto cleanup;
     locked = true;
 
+    // Reset the failed-attempt counter after a successful login.
     for (size_t i = 0; i < login_history_count; i++) {
         if (strcmp(login_history[i].username, username.data) == 0 && strcmp(login_history[i].address, connection->address) == 0) {
 
@@ -713,6 +757,7 @@ static int handle_authentication(Connection *connection) {
         }
     }
 
+    // Authentication state belongs to this connection, so other clients remain unaffected.
     status = 0;
     connection->authenticated = true;
     strcpy(connection->username, username.data);
@@ -725,6 +770,7 @@ cleanup:
         }
     }
 
+    // All paths converge here so resources and the authorization lock are released consistently.
     if (locked) unlock_authorization_registry();
 
     clear_buffer(&username);
@@ -744,6 +790,7 @@ static void *handle_connection(void *argument) {
         int command_status;
 
         if (!strcmp(command_string, "QUIT")) break;
+        // Commands other than LOGIN and QUIT require an authenticated session.
         if (!strcmp(command_string, "LOGIN")) command_status = handle_authentication(connection);
         else if (!connection->authenticated) command_status = reply(connection->socket, "ERR\n");
         else if (!strcmp(command_string, "SEND")) command_status = handle_send(connection->socket, connection->search_root, connection->username);
@@ -754,6 +801,7 @@ static void *handle_connection(void *argument) {
         if (command_status) break;
     }
 
+    // The worker owns the accepted socket and releases it when the client disconnects or QUIT is received.
     close(connection->socket);
 
     free(connection);
@@ -765,6 +813,7 @@ static void *handle_connection(void *argument) {
 int main(const int argc, char **argv) {
     if (argc != 3) print_error_and_exit(false, "Usage: %s <port> <mail-spool-directory>\n", argv[0]);
 
+    // Prevent disconnected clients from terminating the entire server through a failed socket write.
     signal(SIGPIPE,SIG_IGN);
 
     errno = 0;
@@ -777,6 +826,7 @@ int main(const int argc, char **argv) {
     const int listening_socket = socket(AF_INET, SOCK_STREAM, 0);
 
     if (listening_socket < 0) print_error_and_exit(true, "socket");
+    // Allow the server to reuse its listening port after a restart when the previous socket is still in TIME_WAIT.
     if (setsockopt(listening_socket, SOL_SOCKET, SO_REUSEADDR, &(int){1}, sizeof(int)) < 0) {
         close(listening_socket);
 
@@ -811,6 +861,7 @@ int main(const int argc, char **argv) {
             continue;
         }
 
+        // Allocate connection state separately so each worker has data that remains valid for its lifetime.
         Connection *connection = malloc(sizeof(Connection));
 
         if (!connection) {
@@ -845,6 +896,7 @@ int main(const int argc, char **argv) {
             continue;
         }
 
+        // Detaching allows completed client threads to release their resources without being joined.
         pthread_detach(thread);
     }
 }
