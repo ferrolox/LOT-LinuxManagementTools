@@ -240,7 +240,7 @@ static int handle_login(const int client_socket) {
     if (password == NULL || password[0] == '\0') {
         fprintf(stderr, "Password must not be empty.\n");
 
-        result = 0;
+        result = 1;
         goto cleanup;
     }
 
