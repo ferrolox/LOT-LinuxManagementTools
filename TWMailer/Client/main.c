@@ -1,3 +1,4 @@
+
 #define _POSIX_C_SOURCE 200809L
 
 #include <stdio.h>
@@ -17,19 +18,6 @@
 #define USER_MAX 8
 #define SUBJECT_MAX 80
 
-// Validate usernames locally to avoid sending requests the server would reject.
-static int validate_user(const char *username) {
-    const size_t length = strlen(username);
-
-    if (length == 0 || length > USER_MAX) return 0;
-
-    for (size_t i = 0; i < length; i++) {
-        if (!((username[i] >= 'a' && username[i] <= 'z') || (username[i] >= '0' && username[i] <= '9'))) return 0;
-    }
-
-    return 1;
-}
-
 static int read_input(const char *prompt, char **buffer, size_t *capacity) {
     printf("%s", prompt);
     fflush(stdout);
@@ -37,23 +25,28 @@ static int read_input(const char *prompt, char **buffer, size_t *capacity) {
     // getline() avoids fixed input limits for user-provided fields and messages.
     ssize_t length = getline(buffer, capacity, stdin);
 
-    if (length < 0) return feof(stdin) ? 0 : -1;
+    if (length < 0) return feof(stdin) ? 1 : -1;
     if (length > 0 && (*buffer)[length - 1] == '\n') (*buffer)[--length] = '\0';
     if (length > 0 && (*buffer)[length - 1] == '\r') (*buffer)[--length] = '\0';
 
-    return 1;
+    return 0;
 }
 
 static int read_username(const char *prompt, char **username, size_t *capacity) {
     const int result = read_input(prompt, username, capacity);
 
-    if (result != 1) return result;
-    if (!validate_user(*username)) {
+    if (result != 0) return -1;
+
+    const size_t length = strlen(*username);
+
+    // Validate usernames locally to avoid sending requests the server would reject.
+    if (length == 0 || length > USER_MAX ||
+        strspn(*username, "abcdefghijklmnopqrstuvwxyz0123456789") != length) {
         fprintf(stderr, "Invalid username. Use 1-8 lowercase letters or digits.\n");
-        return -1;
+        return 1;
     }
 
-    return 1;
+    return 0;
 }
 
 static int read_password(const char *prompt, char **password, size_t *capacity) {
@@ -76,11 +69,11 @@ static int read_password(const char *prompt, char **password, size_t *capacity) 
 
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &default_configuration) == -1) {
         perror("tcsetattr");
+        printf("\n");
         return -1;
     }
 
     printf("\n");
-
     return result;
 }
 
@@ -88,11 +81,10 @@ static int read_message_number(int *number) {
     char *input = NULL;
     size_t capacity = 0;
 
-    const int result = read_input("Message number: ", &input, &capacity);
-
-    if (result != 1) {
-        free(input);
-        return result;
+    int result = read_input("Message number: ", &input, &capacity);
+    if (result != 0) {
+        if (result == 1) result = -1;
+        goto cleanup;
     }
 
     errno = 0;
@@ -101,14 +93,16 @@ static int read_message_number(int *number) {
 
     if (errno != 0 || end == input || *end != '\0' || value <= 0 || value > INT_MAX) {
         fprintf(stderr, "Invalid message number.\n");
-        free(input);
-        return -1;
+        result = 1;
+        goto cleanup;
     }
 
     *number = (int) value;
-    free(input);
+    result = 0;
 
-    return 1;
+cleanup:
+    free(input);
+    return result;
 }
 
 // TCP may transmit only part of a buffer, so the remaining bytes must be sent separately.
@@ -119,9 +113,13 @@ static int send_all(const int client_socket, const char *buffer, const size_t le
         const ssize_t sent = send(client_socket, buffer + total_sent, length - total_sent, MSG_NOSIGNAL);
 
         if (sent < 0 && errno == EINTR) continue;
-
-        if (sent <= 0) {
+        if (sent < 0) {
             perror("send");
+            return -1;
+        }
+
+        if (sent == 0) {
+            fprintf(stderr, "Connection closed while sending.\n");
             return -1;
         }
 
@@ -132,7 +130,7 @@ static int send_all(const int client_socket, const char *buffer, const size_t le
 }
 
 static int send_line(const int client_socket, const char *line) {
-    if (send_all(client_socket, line, strlen(line)) == -1) return -1;
+    if (send_all(client_socket, line, strlen(line)) != 0) return -1;
 
     return send_all(client_socket, "\n", 1);
 }
@@ -162,12 +160,9 @@ static int read_line(const int client_socket, char **buffer, size_t *capacity) {
         }
 
         if (received == 0) {
-            if (length == 0) {
-                fprintf(stderr, "Server disconnected.\n");
-                return -1;
-            }
+            if (length == 0) fprintf(stderr, "Server disconnected.\n");
+            else fprintf(stderr, "Incomplete response from server.\n");
 
-            fprintf(stderr, "Incomplete response from server.\n");
             return -1;
         }
 
@@ -175,7 +170,7 @@ static int read_line(const int client_socket, char **buffer, size_t *capacity) {
             (*buffer)[length] = '\0';
 
             if (length > 0 && (*buffer)[length - 1] == '\r') (*buffer)[--length] = '\0';
-            return 1;
+            return 0;
         }
 
         // Resize dynamically to support longer lines without overflowing the buffer.
@@ -207,9 +202,12 @@ static int receive_status(const int client_socket) {
 
     int result = read_line(client_socket, &response, &capacity);
 
-    if (result == 1) {
+    if (result == 0) {
         if (strcmp(response, "OK") == 0) printf("Operation successful.\n");
-        else if (strcmp(response, "ERR") == 0) printf("Operation failed.\n");
+        else if (strcmp(response, "ERR") == 0) {
+            printf("Operation failed.\n");
+            result = 1;
+        }
         else {
             fprintf(stderr, "Unexpected server response: %s\n", response);
             result = -1;
@@ -223,30 +221,18 @@ static int receive_status(const int client_socket) {
 static int handle_login(const int client_socket) {
     char *username = NULL;
     char *password = NULL;
+    char *response = NULL;
 
     size_t username_capacity = 0;
     size_t password_capacity = 0;
+    size_t response_capacity = 0;
 
     int result = read_username("Username: ", &username, &username_capacity);
+    if (result != 0) goto cleanup;
 
-    if (result == 0) {
-        free(username);
-        return -1;
-    }
+    result = read_password("Password: ", &password, &password_capacity);
 
-    if (result == -1) {
-        free(username);
-        return 0;
-    }
-
-    result = read_password(
-    "Password: ",
-    &password,
-    &password_capacity
-);
-
-    // Check whether password input was successful.
-    if (result != 1) {
+    if (result != 0) {
         result = -1;
         goto cleanup;
     }
@@ -259,40 +245,37 @@ static int handle_login(const int client_socket) {
         goto cleanup;
     }
 
-    // Send the LOGIN request.
-    if (send_line(client_socket, "LOGIN") == -1 ||
-        send_line(client_socket, username) == -1 ||
-        send_line(client_socket, password) == -1) {
-
+    if (send_line(client_socket, "LOGIN") == -1 || send_line(client_socket, username) == -1 || send_line(client_socket, password) == -1) {
         result = -1;
         goto cleanup;
-        }
+    }
 
-    char *response = NULL;
-    size_t response_capacity = 0;
+    if (send_line(client_socket, "LOGIN") != 0 || send_line(client_socket, username) != 0 || send_line(client_socket, password) != 0) {
+        result = -1;
+        goto cleanup;
+    }
 
     result = read_line(client_socket, &response, &response_capacity);
 
-    if (result == 1) {
-        if (strcmp(response, "OK") == 0) {
-            printf("Login successful.\n");
-            result = 1;
-        }
-        else if (strcmp(response, "ERR") == 0) {
-            printf("Login failed. Check your credentials or try again later.\n");
-            result = 0;
-        }
-        else {
-            fprintf(stderr, "Unexpected server response: %s\n", response);
-            result = -1;
-        }
-    }
+    if (result != 0) goto cleanup;
 
-    free(response);
+    if (strcmp(response, "OK") == 0) {
+        printf("Login successful.\n");
+        result = 0;
+    }
+    else if (strcmp(response, "ERR") == 0) {
+        printf("Login failed. Check your credentials or try again later.\n");
+        result = 1;
+    }
+    else {
+        fprintf(stderr, "Unexpected server response: %s\n", response);
+        result = -1;
+    }
 
 cleanup:
     free(username);
     free(password);
+    free(response);
 
     return result;
 }
@@ -301,53 +284,52 @@ cleanup:
 static int handle_send(const int client_socket) {
     char *receiver = NULL;
     char *subject = NULL;
+    char *line = NULL;
 
     size_t receiver_capacity = 0;
     size_t subject_capacity = 0;
+    size_t line_capacity = 0;
 
     int result = read_username("Receiver: ", &receiver, &receiver_capacity);
-    if (result != 1) goto cleanup;
+    if (result != 0) goto cleanup;
 
     result = read_input("Subject: ", &subject, &subject_capacity);
-    if (result != 1) goto cleanup;
-
-    if (strlen(subject) > SUBJECT_MAX) {
-        fprintf(stderr, "Subject must not exceed 80 characters.\n");
+    if (result != 0) {
         result = -1;
         goto cleanup;
     }
 
-    if (send_line(client_socket, "SEND") == -1 ||
-        send_line(client_socket, receiver) == -1 ||
-        send_line(client_socket, subject) == -1) {
+    if (strlen(subject) > SUBJECT_MAX) {
+        fprintf(stderr, "Subject must not exceed 80 characters.\n");
+        result = 1;
+        goto cleanup;
+    }
+
+    if (send_line(client_socket, "SEND") != 0 ||
+        send_line(client_socket, receiver) != 0 ||
+        send_line(client_socket, subject) != 0) {
         result = -1;
         goto cleanup;
     }
 
     printf("Enter your message. Enter a single '.' to finish:\n");
 
-    char *line = NULL;
-    size_t line_capacity = 0;
-
     while (1) {
         result = read_input("", &line, &line_capacity);
 
-        if (result != 1) {
-            free(line);
+        if (result != 0) {
+            result = -1;
             goto cleanup;
         }
 
         if (strcmp(line, ".") == 0) break;
-        if (send_line(client_socket, line) == -1) {
-            free(line);
+        if (send_line(client_socket, line) != 0) {
             result = -1;
             goto cleanup;
         }
     }
 
-    free(line);
-
-    if (send_line(client_socket, ".") == -1) {
+    if (send_line(client_socket, ".") != 0) {
         result = -1;
         goto cleanup;
     }
@@ -357,38 +339,36 @@ static int handle_send(const int client_socket) {
 cleanup:
     free(receiver);
     free(subject);
+    free(line);
 
     return result;
 }
 
 // The server sends the message count first, determining how many subject lines to receive.
 static int handle_list(const int client_socket) {
-    if (send_line(client_socket, "LIST") == -1) return -1;
+    int status = -1;
+
+    if (send_line(client_socket, "LIST") != 0) return -1;
 
     char *response = NULL;
     size_t response_capacity = 0;
 
     int result = read_line(client_socket, &response, &response_capacity);
-    if (result != 1) {
-        free(response);
-        return -1;
-    }
+    if (result != 0) goto cleanup;
 
     errno = 0;
     char *end;
     const long count = strtol(response, &end, 10);
 
-    if (errno != 0 || end == response || *end != '\0' || count < 0) {
+    if (errno != 0 || end == response || *end != '\0' || count < 0 || count > INT_MAX) {
         fprintf(stderr, "Invalid LIST response from server.\n");
-        free(response);
-        return -1;
+        goto cleanup;
     }
-
-    free(response);
 
     if (count == 0) {
         printf("Inbox is empty or user does not exist.\n");
-        return 0;
+        status = 0;
+        goto cleanup;
     }
 
     printf("\nInbox (%ld messages):\n\n", count);
@@ -396,96 +376,79 @@ static int handle_list(const int client_socket) {
     for (long i = 1; i <= count; i++) {
         result = read_line(client_socket, &response, &response_capacity);
 
-        if (result != 1) {
-            free(response);
-            return -1;
-        }
-
+        if (result != 0) goto cleanup;
         printf("%ld. %s\n", i, response);
     }
 
     printf("\n");
+    status = 0;
 
+cleanup:
     free(response);
-    return 0;
+    return status;
 }
 
 // The stored message ends with a dot line, which marks the end of the server response.
 static int handle_read(const int client_socket) {
+    int status = -1;
     int message_number;
     int result = read_message_number(&message_number);
 
-    if (result != 1) {
-        return result;
-    }
+    if (result != 0) return result;
 
     char number_buffer[32];
     snprintf(number_buffer, sizeof(number_buffer), "%d", message_number);
 
-    if (send_line(client_socket, "READ") == -1 ||
-        send_line(client_socket, number_buffer) == -1) {
-        return -1;
-    }
+    if (send_line(client_socket, "READ") != 0 || send_line(client_socket, number_buffer) != 0) return -1;
 
     char *response = NULL;
     size_t response_capacity = 0;
 
     result = read_line(client_socket, &response, &response_capacity);
-    if (result != 1) {
-        free(response);
-        return -1;
-    }
 
+    if (result != 0) goto cleanup;
     if (strcmp(response, "ERR") == 0) {
         printf("Message could not be found.\n");
-        free(response);
-        return 0;
+        status = 1;
+
+        goto cleanup;
     }
 
     if (strcmp(response, "OK") != 0) {
         fprintf(stderr, "Unexpected server response: %s\n", response);
-        free(response);
-        return -1;
+        goto cleanup;
     }
 
-    free(response);
     printf("\n---------- MESSAGE ----------\n");
 
     /* The stored message ends with the dot line written by the server. */
     while (1) {
         result = read_line(client_socket, &response, &response_capacity);
 
-        if (result != 1) {
-            free(response);
-            return -1;
-        }
-
+        if (result != 0) goto cleanup;
         if (strcmp(response, ".") == 0) break;
 
         printf("%s\n", response);
     }
 
     printf("-----------------------------\n");
+    status = 0;
 
+cleanup:
     free(response);
-    return 0;
+    return status;
 }
 
 static int handle_delete(const int client_socket) {
     int message_number;
     const int result = read_message_number(&message_number);
 
-    if (result != 1) {
-        return result;
-    }
+    if (result != 0) return result;
 
     char number_buffer[32];
     snprintf(number_buffer, sizeof(number_buffer), "%d", message_number);
 
-    if (send_line(client_socket, "DEL") == -1 ||
-        send_line(client_socket, number_buffer) == -1) {
-        return -1;
-    }
+    if (send_line(client_socket, "DEL") != 0 || send_line(client_socket, number_buffer) != 0) return -1;
 
     return receive_status(client_socket);
 }
@@ -549,7 +512,7 @@ static void command_loop(const int client_socket) {
     while (1) {
         int result = read_input("Command: ", &command, &capacity);
 
-        if (result == 0) {
+        if (result == 1) {
             printf("\nInput closed. Disconnecting.\n");
             break;
         }
@@ -564,7 +527,7 @@ static void command_loop(const int client_socket) {
         printf("\n");
 
         if (strcmp(command, "QUIT") == 0) {
-            if (send_line(client_socket, "QUIT") == -1) fprintf(stderr, "Could not send QUIT command.\n");
+            if (send_line(client_socket, "QUIT") != 0) fprintf(stderr, "Could not send QUIT command.\n");
 
             printf("Disconnected.\n");
             break;
@@ -578,12 +541,7 @@ static void command_loop(const int client_socket) {
 
             result = handle_login(client_socket);
 
-            if (result < 0) {
-                fprintf(stderr, "Communication error. Disconnecting.\n");
-                break;
-            }
-
-            if (result == 1) authenticated = true;
+            if (result == 0) authenticated = true;
         }
         else if (!authenticated) printf("Please login first.\n");
         else {
@@ -597,7 +555,7 @@ static void command_loop(const int client_socket) {
             }
         }
 
-        if (result < 0) {
+        if (result == -1) {
             fprintf(stderr, "Communication error. Disconnecting.\n");
             break;
         }
