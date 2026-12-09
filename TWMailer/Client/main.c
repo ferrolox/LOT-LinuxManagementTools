@@ -239,12 +239,34 @@ static int handle_login(const int client_socket) {
         return 0;
     }
 
-    result = read_password("Password: ", &password, &password_capacity);
+    result = read_password(
+    "Password: ",
+    &password,
+    &password_capacity
+);
 
-    if (result != 1 || send_line(client_socket, "LOGIN") == -1 || send_line(client_socket, username) == -1 || send_line(client_socket, password) == -1) {
+    // Check whether password input was successful.
+    if (result != 1) {
         result = -1;
         goto cleanup;
     }
+
+    // Reject empty passwords before sending LOGIN.
+    if (password == NULL || password[0] == '\0') {
+        fprintf(stderr, "Password must not be empty.\n");
+
+        result = 0;
+        goto cleanup;
+    }
+
+    // Send the LOGIN request.
+    if (send_line(client_socket, "LOGIN") == -1 ||
+        send_line(client_socket, username) == -1 ||
+        send_line(client_socket, password) == -1) {
+
+        result = -1;
+        goto cleanup;
+        }
 
     char *response = NULL;
     size_t response_capacity = 0;

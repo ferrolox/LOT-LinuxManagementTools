@@ -625,7 +625,9 @@ static int handle_authentication(Connection *connection) {
     unlock_authorization_registry();
     locked = false;
 
-    if (authenticate(URI, username.data, password.data) != LDAP_SUCCESS) {
+    if (password.data == NULL ||
+    password.length == 0 ||
+    authenticate(URI, username.data, password.data) != LDAP_SUCCESS) {
         fprintf(stderr, "Authentication failed for user '%s'.\n", username.data);
 
         if (lock_authorization_registry() != 0) goto cleanup;
