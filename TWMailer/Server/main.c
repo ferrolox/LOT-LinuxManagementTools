@@ -696,10 +696,7 @@ cleanup:
     clear_buffer(&username);
     clear_buffer(&password);
 
-    if (!status) reply(connection->socket, "OK\n");
-    else reply(connection->socket, "ERR\n");
-
-    return status;
+    return reply(connection->socket, status == 0 ? "OK\n" : "ERR\n");
 }
 
 // Each client can issue multiple commands over one connection until QUIT or a communication error.
