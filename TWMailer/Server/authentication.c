@@ -8,7 +8,7 @@
 #include <unistd.h>
 #include <ldap.h>
 
-static int build_dn(const char *user, char *dn, size_t size) {
+static int build_dn(const char *user, char *dn, const size_t size) {
     if (!user || !dn || !size) return LDAP_PARAM_ERROR;
 
     dn[0] = '\0';
