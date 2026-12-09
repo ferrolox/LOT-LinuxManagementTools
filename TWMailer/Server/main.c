@@ -507,7 +507,10 @@ static int handle_read_delete(const int socket, const char *search_root, const c
 
     if (read_line(socket, &number, FIELD_MAX)) goto cleanup;
 
-    if (!validate_user(username) || parse_index(number.data, &message_index) || lock_user_inbox(username) != 0) goto cleanup;
+    if (!validate_user(username) || parse_index(number.data, &message_index) || lock_user_inbox(username) != 0) {
+        status = reply(socket, "ERR\n");
+        goto cleanup;
+    }
 
     locked = true;
 
@@ -629,6 +632,9 @@ static int handle_authentication(Connection *connection) {
     if (password.data == NULL || password.length == 0 || authenticate(URI, username.data, password.data) != LDAP_SUCCESS) {
         fprintf(stderr, "Authentication failed for user '%s'.\n", username.data);
 
+        if (read_line(connection->socket, &username, FIELD_MAX) || read_line(connection->socket, &password, FIELD_MAX)) goto cleanup;
+        if (username.data == NULL || !validate_user(username.data)) goto cleanup;
+
         if (lock_authorization_registry() != 0) goto cleanup;
         locked = true;
 
@@ -669,9 +675,28 @@ static int handle_authentication(Connection *connection) {
                 perror("fprintf-blacklist");
                 goto cleanup;
             }
+
+            if (fflush(blacklist) != 0) {
+                perror("fflush-blacklist");
+                goto cleanup;
+            }
+
+            login_history[i].attempts = 0;
         }
 
         goto cleanup;
+    }
+
+    if (lock_authorization_registry() != 0) goto cleanup;
+    locked = true;
+
+    for (size_t i = 0; i < login_history_count; i++) {
+        if (strcmp(login_history[i].username, username.data) == 0
+            && strcmp(login_history[i].address, connection->address) == 0) {
+
+            login_history[i].attempts = 0;
+            break;
+            }
     }
 
     status = 0;
