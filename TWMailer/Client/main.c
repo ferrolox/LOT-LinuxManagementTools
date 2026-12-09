@@ -482,7 +482,7 @@ static void command_loop(int socket_fd) {
             printf("Disconnected.\n");
             break;
         } else {
-            printf("Unknown command. Please enter SEND, LIST, READ, DEL or QUIT.\n");
+            printf("Unknown command. Please enter LOGIN, SEND, LIST, READ, DEL or QUIT.\n");
             continue;
         }
 

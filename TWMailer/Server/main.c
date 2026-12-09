@@ -482,6 +482,21 @@ static int parse_index(const char *number_string, size_t *message_index) {
 }
 
 // LIST, READ and DEL use the same sorted file list so their message numbers stay consistent.
+static int skip_first_line(const int fd) {
+    char character;
+    ssize_t bytes_read;
+
+    for (;;){
+        bytes_read = read(fd, &character, 1);
+
+        if (bytes_read < 0 && errno == EINTR) continue;
+
+        if (bytes_read <= 0) return -1;
+
+        if (character == '\n') return 0;
+    }
+}
+
 
 static int handle_read_delete(const int socket, const char *search_root, const char *username, const int del) {
     char directory[PATH_MAX], path[PATH_MAX];
@@ -512,6 +527,13 @@ static int handle_read_delete(const int socket, const char *search_root, const c
         const int fd = open(path, O_RDONLY);
 
         if (fd < 0) {
+            status = reply(socket, "ERR\n");
+            goto cleanup;
+        }
+
+        // Skip the sender line to match the SEND protocol.
+        if (skip_first_line(fd) != 0) {
+            close(fd);
             status = reply(socket, "ERR\n");
             goto cleanup;
         }
@@ -691,13 +713,13 @@ static void *handle_connection(void *argument) {
         const char *command_string = command.data ? command.data : "";
         int command_status;
 
+        if (!strcmp(command_string, "QUIT")) break;
         if (!strcmp(command_string, "LOGIN")) command_status = handle_authentication(connection);
         else if (!connection->authenticated) command_status = reply(connection->socket, "ERR\n");
         else if (!strcmp(command_string, "SEND")) command_status = handle_send(connection->socket, connection->search_root, connection->username);
         else if (!strcmp(command_string, "LIST")) command_status = handle_list(connection->socket, connection->search_root, connection->username);
         else if (!strcmp(command_string, "READ")) command_status = handle_read_delete(connection->socket, connection->search_root, connection->username, 0);
         else if (!strcmp(command_string, "DEL")) command_status = handle_read_delete(connection->socket, connection->search_root, connection->username,1);
-        else if (!strcmp(command_string, "QUIT")) break;
         else command_status = reply(connection->socket, "ERR\n");
         if (command_status) break;
     }
